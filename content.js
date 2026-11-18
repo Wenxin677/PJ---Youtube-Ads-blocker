@@ -21,6 +21,9 @@
       '.ytp-skip-ad-button',
       '.ytp-ad-skip-button-modern',
       '.ytp-ad-skip-button',
+      '.ytp-ad-skip-button-container button',
+      '.ytp-ad-skip-button-slot button',
+      'button[id^="skip-button"]',
     ],
 
     // Display ads hidden through one injected <style>.
@@ -115,11 +118,33 @@
   // ---------------------------------------------------------------------------
   // Ad fast-forward
   // ---------------------------------------------------------------------------
+  // YouTube ignores a bare .click() on the newer skip button (the event is untrusted),
+  // so replay the whole pointer/mouse sequence at the button's centre, then .click().
+  function pressButton(btn) {
+    try {
+      const r = btn.getBoundingClientRect();
+      const base = {
+        bubbles: true, cancelable: true, composed: true, view: window,
+        clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0,
+      };
+      for (const type of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+        const Ctor = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+        btn.dispatchEvent(new Ctor(type, { ...base, pointerType: 'mouse', isPrimary: true }));
+      }
+      btn.click();
+    } catch (_) { /* never throw */ }
+  }
+
   function clickSkipButtons() {
     try {
       if (!player) return;
+      const seen = new Set();
       for (const selector of CONFIG.skipButtonSelectors) {
-        player.querySelectorAll(selector).forEach((btn) => btn.click());
+        player.querySelectorAll(selector).forEach((btn) => {
+          if (seen.has(btn)) return;
+          seen.add(btn);
+          pressButton(btn);
+        });
       }
     } catch (_) { /* never throw */ }
   }
