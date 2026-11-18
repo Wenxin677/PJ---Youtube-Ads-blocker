@@ -21,6 +21,8 @@
       '.ytp-skip-ad-button',
       '.ytp-ad-skip-button-modern',
       '.ytp-ad-skip-button',
+      '.ytp-ad-skip-button-container button',
+      '.ytp-skip-ad button',
     ],
 
     // Display ads hidden through one injected <style>.
@@ -53,7 +55,7 @@
     // Tunables
     adPlaybackRate: 16,        // Chrome's maximum
     fallbackPlaybackRate: 1,   // used if the "saved" rate looks like our own ad rate
-    adTickMs: 200,             // re-assert ad handling while an ad is showing
+    adTickMs: 100,             // re-assert ad handling while an ad is showing
     checkThrottleMs: 250,      // throttle for root-observer work
     counterFlushMs: 2000,      // batch counter writes
     seekEpsilonSec: 0.05,
@@ -115,13 +117,16 @@
   // ---------------------------------------------------------------------------
   // Ad fast-forward
   // ---------------------------------------------------------------------------
+  // Returns true if at least one skip button was clicked.
   function clickSkipButtons() {
+    let clicked = false;
     try {
-      if (!player) return;
+      if (!player) return false;
       for (const selector of CONFIG.skipButtonSelectors) {
-        player.querySelectorAll(selector).forEach((btn) => btn.click());
+        player.querySelectorAll(selector).forEach((btn) => { btn.click(); clicked = true; });
       }
     } catch (_) { /* never throw */ }
+    return clicked;
   }
 
   // Runs on ad start and then every adTickMs while the ad is showing.
@@ -136,11 +141,21 @@
         video.muted = true;
         if (video.playbackRate !== CONFIG.adPlaybackRate) video.playbackRate = CONFIG.adPlaybackRate;
 
+        // Prefer the skip button: it hands control back to the video immediately.
+        // Seeking to the end of an ad can leave a black stall while the player waits
+        // for the next stream, so only seek when there is no skip button to click.
+        if (clickSkipButtons()) return;
+
         // Seeking is only safe once the duration is a real, finite number.
         const d = video.duration;
         if (Number.isFinite(d) && d > 0 && video.currentTime < d - CONFIG.seekEpsilonSec) {
           video.currentTime = d;
+        } else if (video.paused || video.ended) {
+          // Ad is already at its end but still showing: nudge playback along.
+          const p = video.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
         }
+        return;
       }
       clickSkipButtons();
     } catch (_) { /* never throw */ }
