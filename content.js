@@ -55,6 +55,7 @@
     // Tunables
     adPlaybackRate: 16,        // Chrome's maximum
     fallbackPlaybackRate: 1,   // used if the "saved" rate looks like our own ad rate
+    skipGraceMs: 150,          // wait this long for a skip click to work before seeking
     adTickMs: 100,             // re-assert ad handling while an ad is showing
     checkThrottleMs: 250,      // throttle for root-observer work
     counterFlushMs: 2000,      // batch counter writes
@@ -74,6 +75,7 @@
   let adShowing = false;
   let adTimer = null;
   let checkTimer = null;
+  let firstSkipClickAt = 0;   // when we first clicked a skip button during the current ad
   let saved = null;           // { video, muted, rate } — saved once per ad cycle
   let pendingCount = 0;
   let flushTimer = null;
@@ -117,13 +119,24 @@
   // ---------------------------------------------------------------------------
   // Ad fast-forward
   // ---------------------------------------------------------------------------
+  // YouTube's newer skip button can ignore a bare .click(); send the full pointer sequence too.
+  function realClick(el) {
+    try {
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+        const Ctor = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+        el.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, composed: true, view: window }));
+      }
+      el.click();
+    } catch (_) { /* never throw */ }
+  }
+
   // Returns true if at least one skip button was clicked.
   function clickSkipButtons() {
     let clicked = false;
     try {
       if (!player) return false;
       for (const selector of CONFIG.skipButtonSelectors) {
-        player.querySelectorAll(selector).forEach((btn) => { btn.click(); clicked = true; });
+        player.querySelectorAll(selector).forEach((btn) => { realClick(btn); clicked = true; });
       }
     } catch (_) { /* never throw */ }
     return clicked;
@@ -141,10 +154,12 @@
         video.muted = true;
         if (video.playbackRate !== CONFIG.adPlaybackRate) video.playbackRate = CONFIG.adPlaybackRate;
 
-        // Prefer the skip button: it hands control back to the video immediately.
-        // Seeking to the end of an ad can leave a black stall while the player waits
-        // for the next stream, so only seek when there is no skip button to click.
-        if (clickSkipButtons()) return;
+        // Prefer the skip button, but never rely on it alone: if the ad is still showing
+        // shortly after we clicked, fall through and seek to the end as well.
+        if (clickSkipButtons()) {
+          if (!firstSkipClickAt) firstSkipClickAt = Date.now();
+          if (Date.now() - firstSkipClickAt < CONFIG.skipGraceMs) return;
+        }
 
         // Seeking is only safe once the duration is a real, finite number.
         const d = video.duration;
@@ -193,6 +208,7 @@
     const showing = isAdState();
     if (showing && !adShowing) {            // not-showing -> showing: one new ad cycle
       adShowing = true;
+      firstSkipClickAt = 0;
       countSkip();
       startAdLoop();
     } else if (!showing && adShowing) {     // showing -> not-showing: give the video back
