@@ -15,12 +15,26 @@ A small Manifest V3 Chrome extension for **personal use** (loaded unpacked) that
 - **SPA-aware** – survives player replacement and `yt-navigate-finish` soft navigations.
 - **Live toggle** – a popup switch enables/disables everything without reloading tabs, and shows a live ads-skipped counter with a reset button.
 
+## v2 additions
+
+- **Multi-signal ad detection** – the `ad-showing` / `ad-interrupting` player classes (strong signal) *or* two corroborating ad-only DOM elements inside `.video-ads` (weak signals, survives class renames). A single stray element never triggers anything.
+- **Watchdog + degraded mode** – an "ad" lasting > 60 s is treated as a false positive and the video is handed back (mute/speed restored, 15 s cooldown). More than 10 caught errors/min makes the content script drop its CSS and stop touching the player for 60 s.
+- **Auto-play engine** – event-driven (`canplay`), once per navigation, max 3 plain `video.play()` attempts, only on `/watch`, `/shorts/`, `/live/`. A `NotAllowedError` ends it (no muting/click tricks), `autoplay=0` and any trusted user click/key cancel it, an explicit pause is never overridden. Stalled buffering gets at most 2 in-place re-seeks per navigation; a video that was playing before an ad is resumed once after it.
+- **Redirect guard** (service worker, needs `tabs`) – only tabs opened *from a YouTube tab* are examined. Closed when the URL is an unambiguous ad click-through (doubleclick / googleadservices / googlesyndication / `/aclk`…), or when the page opened it while an ad was playing (or ended < 6 s ago) and no trusted link click happened within 2.5 s. Typed/bookmarked tabs, YouTube/Google-account URLs and user-clicked links are never closed; max 6 closes/min; the opener tab is re-focused. Ad hosts are also blocked at the network layer for YouTube-initiated top-level navigations.
+- **Narrower observers** – the document-wide observer is dropped once the player and popup container are found; afterwards only the player's class, its parent's children, `.video-ads` and `ytd-popup-container` are observed (≈30 % less script time under heavy DOM churn in `test/run.js --perf-only`).
+- **Diagnostics** – popup → *Copy diagnostics* copies the content script's event log, error count and the redirect-guard log.
+- Popup has toggles for auto-play and the redirect guard, plus an "ad tabs closed" counter.
+
+## Testing
+
+`node test/run.js [extensionDir] [--perf-only]` loads the unpacked extension into real Chromium (Playwright) against a mock YouTube page (`test/mock.html`, served for `www.youtube.com` via request interception; needs `ffmpeg` and `playwright`). It covers ad fast-forward + restore, DOM-signal-only ads, false-positive guard, anti-adblock dialog vs Share dialog, display-ad hiding, SPA navigation auto-play, user pause, `autoplay=0`, browser autoplay-policy capping, the redirect guard (ad popup closed / ad URL closed / no-ad popup kept / user link kept), toggle, diagnostics and a performance run. **It cannot exercise real YouTube** (not reachable from the dev sandbox): selectors for real ad markup, Shorts, playlists, fullscreen/theater/PiP/captions/quality/speed/shortcuts are preserved by design (nothing touches those controls) but were *not* verified on live YouTube.
+
 ## Project structure
 
 | File | Purpose |
 | --- | --- |
-| `manifest.json` | MV3 manifest. Permissions: `declarativeNetRequest`, `storage` only. |
-| `background.js` | Service worker: initializes defaults, enables/disables the DNR ruleset on toggle. |
+| `manifest.json` | MV3 manifest. Permissions: `declarativeNetRequest`, `storage`, `tabs` (redirect guard only). |
+| `background.js` | Service worker: defaults, DNR ruleset toggle, redirect guard (decision logic is a pure function). |
 | `content.js` | Ad detection, fast-forward, display-ad CSS, enforcement-dialog cleanup. All selectors live in the `CONFIG` object at the top. |
 | `rules.json` | Declarative net request block rules for ad domains and trackers. |
 | `popup.html` / `popup.js` | Toggle switch, live counter, "Reset counter". |
@@ -58,6 +72,11 @@ When YouTube changes its markup, edit the `CONFIG` object at the top of `content
 Network rules are in `rules.json` (standard `urlFilter` syntax). If something on YouTube breaks, first try disabling the extension via the popup to see whether a rule is responsible.
 
 ## Limitations
+
+- Shorts: ad slots are hidden by CSS but not auto-advanced; the Shorts player has no `ad-showing` class.
+- A user who deliberately clicks "Visit advertiser" during an ad is treated like any ad popup only if the resulting URL is an ad click-through host or no ordinary link was clicked; this is a heuristic.
+- Auto-play cannot override Chrome's autoplay policy (a tab with no prior user interaction may stay paused); that is intentional.
+- Server-side-inserted ads (no client-visible ad state) cannot be detected.
 
 - Server-side ad insertion and YouTube's detection can change at any time and may require selector or logic updates.
 - Pending counter increments in an open tab may be lost if you press "Reset counter" at the exact moment they flush.

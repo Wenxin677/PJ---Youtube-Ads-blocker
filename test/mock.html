@@ -1,0 +1,64 @@
+<!DOCTYPE html><html><head><title>mock youtube</title></head>
+<body>
+<ytd-app>
+  <ytd-masthead></ytd-masthead>
+  <ytd-popup-container></ytd-popup-container>
+  <div id="player-wrap">
+    <div id="movie_player" class="html5-video-player">
+      <div class="html5-video-container"><video class="html5-main-video" playsinline></video></div>
+      <div class="video-ads ytp-ad-module"></div>
+    </div>
+  </div>
+  <div id="below">
+    <ytd-rich-item-renderer id="real1">real recommendation</ytd-rich-item-renderer>
+    <ytd-ad-slot-renderer id="ad1">sponsored</ytd-ad-slot-renderer>
+    <ytd-merch-shelf-renderer id="merch">merch</ytd-merch-shelf-renderer>
+    <a id="desc-link" href="https://shop.example.com/desc" target="_blank">description link</a>
+  </div>
+  <div id="churn"></div>
+</ytd-app>
+<script>
+  const v = document.querySelector('video'), p = document.getElementById('movie_player');
+  const base = location.origin;
+  v.src = base + '/content.webm';
+  v.playbackRate = 1.5;                 // the user's own speed — must be restored after ads
+  v.addEventListener('loadedmetadata', () => { v.playbackRate = 1.5; });
+  const weakEls = [];
+  window.mock = {
+    startAd({ classes = true } = {}) {
+      v.dataset.content = v.src; v.dataset.t = v.currentTime;
+      v.src = base + '/ad.webm'; v.play().catch(() => {});
+      if (classes) p.classList.add('ad-showing', 'ad-interrupting');
+      for (const c of ['ytp-ad-player-overlay', 'ytp-ad-text']) { const e = document.createElement('div'); e.className = c; document.querySelector('.video-ads').appendChild(e); weakEls.push(e); }
+    },
+    endAd({ classes = true } = {}) {
+      if (classes) p.classList.remove('ad-showing', 'ad-interrupting');
+      weakEls.splice(0).forEach((e) => e.remove());
+      v.src = v.dataset.content; v.addEventListener('loadedmetadata', () => { v.currentTime = Number(v.dataset.t) || 0; }, { once: true });
+      v.play().catch(() => {});
+    },
+    singleWeakSignal() { const e = document.createElement('div'); e.className = 'ytp-ad-text'; document.querySelector('.video-ads').appendChild(e); weakEls.push(e); },
+    clearWeak() { weakEls.splice(0).forEach((e) => e.remove()); },
+    addDialogs() {
+      const host = document.querySelector('ytd-popup-container');
+      host.insertAdjacentHTML('beforeend', '<tp-yt-paper-dialog id="enf"><ytd-enforcement-message-view-model>Ad blockers violate</ytd-enforcement-message-view-model></tp-yt-paper-dialog><tp-yt-paper-dialog id="share-dialog">Share</tp-yt-paper-dialog><tp-yt-iron-overlay-backdrop></tp-yt-iron-overlay-backdrop>');
+      document.body.style.overflow = 'hidden';
+    },
+    displayAds() {
+      const vis = (id) => getComputedStyle(document.getElementById(id)).display !== 'none';
+      return !vis('ad1') && !vis('merch') && vis('real1');
+    },
+    spaNavigate(id) {
+      history.pushState({}, '', '/watch?v=' + id);
+      v.pause(); v.src = base + '/content.webm'; v.load();
+      document.dispatchEvent(new Event('yt-navigate-finish'));
+    },
+    state() { return { muted: v.muted, rate: v.playbackRate, time: v.currentTime, duration: v.duration, paused: v.paused }; },
+    churn(ms) {
+      const host = document.getElementById('churn'); const end = performance.now() + ms;
+      (function tick() { for (let i = 0; i < 40; i++) { const e = document.createElement('div'); e.textContent = i; host.appendChild(e); if (host.childNodes.length > 200) host.firstChild.remove(); }
+        if (performance.now() < end) setTimeout(tick, 5); })();
+    },
+  };
+</script>
+</body></html>
