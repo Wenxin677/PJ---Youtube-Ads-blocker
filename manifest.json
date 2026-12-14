@@ -1,11 +1,18 @@
 {
   "manifest_version": 3,
   "name": "YouTube Ad Skipper",
-  "version": "1.0.0",
-  "description": "Personal-use YouTube ad skipper: fast-forwards in-video ads, hides display ads and blocks ad-network requests.",
+  "version": "2.0.0",
+  "description": "Personal-use YouTube ad skipper: safely fast-forwards in-video ads, hides display ads, blocks ad-network requests, auto-plays videos and closes ad popup tabs.",
   "minimum_chrome_version": "110",
-  "permissions": ["declarativeNetRequest", "storage"],
-  "host_permissions": ["*://*.youtube.com/*", "*://*.youtube-nocookie.com/*"],
+  "permissions": [
+    "declarativeNetRequest",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "*://*.youtube.com/*",
+    "*://*.youtube-nocookie.com/*"
+  ],
   "background": {
     "service_worker": "background.js"
   },
@@ -15,8 +22,13 @@
   },
   "content_scripts": [
     {
-      "matches": ["*://*.youtube.com/*", "*://*.youtube-nocookie.com/*"],
-      "js": ["content.js"],
+      "matches": [
+        "*://*.youtube.com/*",
+        "*://*.youtube-nocookie.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_start",
       "all_frames": true
     }

@@ -24,6 +24,7 @@
     .switch input:checked + .slider::after { transform: translateX(18px); }
     .switch input:focus-visible + .slider { outline: 2px solid var(--fg); outline-offset: 2px; }
     .count { font-size: 28px; font-weight: 600; }
+    .count.small { font-size: 18px; }
     .label { color: var(--muted); font-size: 12px; }
     button { font: inherit; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px;
              background: transparent; color: var(--fg); cursor: pointer; }
@@ -33,9 +34,23 @@
 <body>
   <h1>YouTube Ad Skipper</h1>
   <div class="row">
-    <label for="toggle">Enabled</label>
+    <label for="enabled">Enabled</label>
     <span class="switch">
-      <input type="checkbox" id="toggle" role="switch">
+      <input type="checkbox" id="enabled" role="switch">
+      <span class="slider" aria-hidden="true"></span>
+    </span>
+  </div>
+  <div class="row">
+    <label for="autoplay">Auto-play videos</label>
+    <span class="switch">
+      <input type="checkbox" id="autoplay" role="switch">
+      <span class="slider" aria-hidden="true"></span>
+    </span>
+  </div>
+  <div class="row">
+    <label for="redirectGuard">Close ad popup tabs</label>
+    <span class="switch">
+      <input type="checkbox" id="redirectGuard" role="switch">
       <span class="slider" aria-hidden="true"></span>
     </span>
   </div>
@@ -45,6 +60,13 @@
       <div class="label">ads skipped</div>
     </div>
     <button type="button" id="reset">Reset counter</button>
+  </div>
+  <div class="row">
+    <div>
+      <div class="count small" id="blocked">0</div>
+      <div class="label">ad tabs closed</div>
+    </div>
+    <button type="button" id="diag">Copy diagnostics</button>
   </div>
   <script src="popup.js"></script>
 </body>
