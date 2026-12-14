@@ -94,6 +94,8 @@
     checkThrottleMs: 250,      // throttle for observer work
     counterFlushMs: 2000,      // batch counter writes
     seekEpsilonSec: 0.05,
+    seekGraceMs: 150,          // no seeking in the first moments of an ad cycle
+    maxAdDurationSec: 900,     // never seek media longer than this (real content, not an ad)
     maxErrorsPerMinute: 10,    // above this the extension goes "degraded" (hands the player back)
     degradedCooldownMs: 60000,
     diagMax: 60,
@@ -157,6 +159,7 @@
         degradedUntil = now + CONFIG.degradedCooldownMs;
         log('degraded', 'too many errors; player handed back');
         enterDegraded();
+        setTimeout(() => { if (started) { scheduleCheck(); evaluateAdState(); } }, CONFIG.degradedCooldownMs + 100);
       }
       return undefined;
     }
@@ -263,8 +266,12 @@
         if (video.playbackRate !== CONFIG.adPlaybackRate) video.playbackRate = CONFIG.adPlaybackRate;
 
         // Seeking is only safe once the duration is a real, finite number (live streams report Infinity).
+        // Skip the very first tick (the <video> may still hold real content while the ad source swaps in)
+        // and anything too long to be an ad.
         const d = video.duration;
-        if (Number.isFinite(d) && d > 0 && video.currentTime < d - CONFIG.seekEpsilonSec) {
+        if (Date.now() - adSince >= CONFIG.seekGraceMs && video.readyState >= 1 &&
+            Number.isFinite(d) && d > 0 && d <= CONFIG.maxAdDurationSec &&
+            video.currentTime < d - CONFIG.seekEpsilonSec) {
           video.currentTime = d;
         }
       }
@@ -275,6 +282,7 @@
   function watchdogRelease() {
     log('watchdog', 'ad state lasted > ' + CONFIG.maxAdLoopMs + 'ms; treating as false positive');
     adCooldownUntil = Date.now() + CONFIG.watchdogCooldownMs;
+    setTimeout(() => { if (started) evaluateAdState(); }, CONFIG.watchdogCooldownMs + 100);
     if (adShowing) { adShowing = false; stopAdLoop(); }
     restorePlayback();
   }
@@ -393,7 +401,6 @@
     let video = null;
     let timers = [];
     let stuckTimer = null;
-    let afterAdPending = false;
 
     const clearTimers = () => { timers.forEach(clearTimeout); timers = []; };
     const clearStuck = () => { if (stuckTimer) { clearTimeout(stuckTimer); stuckTimer = null; } };
@@ -457,7 +464,8 @@
         safe('nudge', () => { v.currentTime = v.currentTime; }); // re-seek in place: kicks a stalled buffer
       }, CONFIG.autoplay.stuckAfterMs);
     };
-    const onPlaying = () => { clearStuck(); };
+    // Already playing (e.g. YouTube started it): nothing left to do, and a later pause is the user's.
+    const onPlaying = () => { clearStuck(); if (!done) { done = true; clearTimers(); } };
     const onTrustedInput = (e) => {
       if (!e.isTrusted || done) return;
       done = true; // the user took over for this navigation
@@ -491,7 +499,7 @@
       // New navigation / new player: reset counters and arm.
       arm() {
         token += 1;
-        attempts = 0; nudges = 0; afterAdPending = false;
+        attempts = 0; nudges = 0;
         clearTimers(); clearStuck();
         done = !(prefs.autoplay && eligiblePage());
         bindVideo(getVideo());
@@ -503,8 +511,7 @@
         const t = setTimeout(() => {
           if (myToken !== token) return;
           const v = getVideo();
-          if (canPlayNow(v) && !afterAdPending) {
-            afterAdPending = true;
+          if (canPlayNow(v)) {
             try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (_) { /* ignore */ }
             log('resume-after-ad');
           }
@@ -612,7 +619,7 @@
     CONFIG.navigationEvents.forEach((ev) => document.addEventListener(ev, onNavigate));
     document.addEventListener('pointerdown', autoplay.onTrustedInput, true);
     document.addEventListener('keydown', autoplay.onTrustedInput, true);
-    document.addEventListener('click', onLinkClick, true);
+    ['click', 'auxclick', 'contextmenu', 'keydown'].forEach((ev) => document.addEventListener(ev, onLinkClick, true));
     check();
   }
 
@@ -626,7 +633,7 @@
     CONFIG.navigationEvents.forEach((ev) => document.removeEventListener(ev, onNavigate));
     document.removeEventListener('pointerdown', autoplay.onTrustedInput, true);
     document.removeEventListener('keydown', autoplay.onTrustedInput, true);
-    document.removeEventListener('click', onLinkClick, true);
+    ['click', 'auxclick', 'contextmenu', 'keydown'].forEach((ev) => document.removeEventListener(ev, onLinkClick, true));
     if (adShowing) send({ type: 'ad-state', active: false });
     adShowing = false;
     stopAdLoop();
@@ -640,10 +647,18 @@
 
   // Tell the background worker about a genuine, trusted click on an ordinary link so that
   // the redirect guard never treats the resulting tab as an ad popup.
+  // Any trusted click / middle-click / context-menu / Enter outside the ad UI counts as user intent
+  // (covers new-tab links, share-dialog popups, "open in new tab" from the context menu).
+  let lastIntentSent = 0;
   function onLinkClick(e) {
     if (!e.isTrusted) return;
-    const a = e.target && e.target.closest && e.target.closest('a[href]');
-    if (a && !(player && player.contains(a))) send({ type: 'user-link' });
+    if (e.type === 'keydown' && e.key !== 'Enter') return;
+    const t = e.target;
+    if (adShowing && player && t && player.contains && player.contains(t)) return; // clicks on the ad itself are not intent
+    const now = Date.now();
+    if (now - lastIntentSent < 300) return;
+    lastIntentSent = now;
+    send({ type: 'user-link' });
   }
 
   function apply() {

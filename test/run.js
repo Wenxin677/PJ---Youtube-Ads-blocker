@@ -73,7 +73,7 @@ async function main() {
     await page.evaluate(() => window.mock.startAd({ classes: false }));
     await sleep(1000);
     s = await page.evaluate(() => window.mock.state());
-    check('ad: detected from DOM signals when class markers are absent', s.muted && s.rate === 16);
+    check('ad: detected from DOM signals when class markers are absent', s.muted && s.rate === 16, JSON.stringify(s));
     await page.evaluate(() => window.mock.endAd({ classes: false }));
     await sleep(1000);
 

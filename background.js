@@ -11,6 +11,16 @@ const USER_LINK_MS = 2500;        // a trusted link click this close to a tab op
 const CANDIDATE_TTL_MS = 15000;   // how long a freshly opened tab is evaluated before we give up
 const MAX_CLOSES_PER_MIN = 6;     // safety valve against any runaway closing
 const LOG_MAX = 30;
+const AD_ACTIVE_MAX_MS = 120000;  // an 'ad active' flag older than this is stale (content script died mid-ad)
+const SETTLE_MS = 400;            // let a just-sent user-intent message land before using the timing heuristic
+
+// Serialises storage read-modify-write sequences (the worker may handle events concurrently).
+let lockChain = Promise.resolve();
+function withLock(fn) {
+  const run = lockChain.then(fn, fn);
+  lockChain = run.catch(() => {});
+  return run;
+}
 
 // Hosts that are never ad popups, whatever else is true.
 const SAFE_HOST = /(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be|accounts\.google\.com|google\.com)$/i;
@@ -63,7 +73,9 @@ function isAdUrl(url) {
   if (!host) return false;
   if (AD_HOST.test(host)) return true;
   // Path patterns only count on Google ad infrastructure, never on arbitrary sites.
-  return /(^|\.)google\.[a-z.]+$/i.test(host) && AD_PATH.test(url);
+  let path = '';
+  try { path = new URL(url).pathname + new URL(url).search; } catch (_) { return false; }
+  return /(^|\.)google\.[a-z.]+$/i.test(host) && AD_PATH.test(path);
 }
 
 // Returns 'close' | 'wait' | 'keep'.
@@ -71,11 +83,13 @@ function decide({ url, createdAt, now, openerState }) {
   if (!url || url === 'about:blank' || url.startsWith('chrome://newtab')) return 'wait';
   if (!/^https?:/i.test(url)) return 'keep';
   const host = hostOf(url);
-  if (!host || SAFE_HOST.test(host) && !AD_PATH.test(url)) return 'keep';
+  if (!host) return 'keep';
+  if (isAdUrl(url)) return 'close';                       // unambiguous ad click-through
+  if (SAFE_HOST.test(host)) return 'keep';                // YouTube / Google pages are never closed by timing
   const s = openerState || {};
   const userLinkNear = s.linkAt && Math.abs(createdAt - s.linkAt) <= USER_LINK_MS;
-  if (isAdUrl(url)) return 'close';                       // unambiguous ad click-through
-  const adRecent = s.adActive || (s.adEnd && now - s.adEnd <= AD_RECENT_MS);
+  const adRecent = (s.adActive && s.adAt && now - s.adAt <= AD_ACTIVE_MAX_MS) ||
+    (s.adEnd && now - s.adEnd <= AD_RECENT_MS);
   if (adRecent && !userLinkNear) return 'close';          // opened by the page while an ad was playing
   return 'keep';
 }
@@ -89,17 +103,19 @@ async function getTabState(tabId) {
   const r = await chrome.storage.session.get(key);
   return r[key] || {};
 }
-async function patchTabState(tabId, patch) {
-  const key = 't' + tabId;
-  const cur = await getTabState(tabId);
-  await chrome.storage.session.set({ [key]: { ...cur, ...patch } });
+function patchTabState(tabId, patch) {
+  return withLock(async () => {
+    const key = 't' + tabId;
+    const cur = await getTabState(tabId);
+    await chrome.storage.session.set({ [key]: { ...cur, ...patch } });
+  });
 }
 
 chrome.runtime.onMessage.addListener((msg, sender) => {
   const tabId = sender && sender.tab && sender.tab.id;
   if (tabId === undefined || !msg) return;
   if (msg.type === 'ad-state') {
-    patchTabState(tabId, msg.active ? { adActive: true } : { adActive: false, adEnd: Date.now() });
+    patchTabState(tabId, msg.active ? { adActive: true, adAt: Date.now() } : { adActive: false, adEnd: Date.now() });
   } else if (msg.type === 'user-link') {
     patchTabState(tabId, { linkAt: Date.now() });
   }
@@ -111,7 +127,9 @@ async function addLog(entry) {
   await chrome.storage.local.set({ redirectLog: redirectLog.slice(-LOG_MAX) });
 }
 
-async function evaluateCandidate(tabId, url) {
+function evaluateCandidate(tabId, url) { return withLock(() => evaluateCandidateLocked(tabId, url)); }
+
+async function evaluateCandidateLocked(tabId, url) {
   const ckey = 'c' + tabId;
   const got = await chrome.storage.session.get(ckey);
   const cand = got[ckey];
@@ -122,8 +140,10 @@ async function evaluateCandidate(tabId, url) {
   const { redirectGuard = true } = await chrome.storage.local.get('redirectGuard');
   if (redirectGuard === false) { await chrome.storage.session.remove(ckey); return; }
 
+  // Non-ad-host URLs rely on timing: give a just-sent user-intent message time to be stored.
+  if (!isAdUrl(url || '') && now - cand.createdAt < SETTLE_MS) await new Promise((r) => setTimeout(r, SETTLE_MS));
   const openerState = await getTabState(cand.opener);
-  const verdict = decide({ url, createdAt: cand.createdAt, now, openerState });
+  const verdict = decide({ url, createdAt: cand.createdAt, now: Date.now(), openerState });
   if (verdict === 'wait') return;
   await chrome.storage.session.remove(ckey);
   if (verdict !== 'close') return;
@@ -158,6 +178,8 @@ chrome.tabs.onCreated.addListener(async (tab) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  // A navigating opener has lost its content script: its "ad active" flag is stale.
+  if (changeInfo.status === 'loading') patchTabState(tabId, { adActive: false }).catch(() => {});
   if (changeInfo.url || changeInfo.status) evaluateCandidate(tabId, changeInfo.url || tab.pendingUrl || tab.url).catch(() => {});
 });
 
