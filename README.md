@@ -4,9 +4,18 @@ A small Manifest V3 Chrome extension for **personal use** (loaded unpacked) that
 
 > Detection avoidance can't be guaranteed. YouTube changes its markup and anti-adblock logic regularly, so this project is built to be easy to patch (see [Maintenance](#maintenance)). Use it at your own risk and in line with YouTube's Terms of Service.
 
+## v3 — automatic Skip Ad engine and new popup
+
+- **Auto-click Skip Ad** (`autoSkip` toggle). Discovery is not a single selector: several class/id/aria-label patterns inside the player are normalised to the real `<button>`, then filtered by an exclusion list (visit-advertiser, close, mute, survey, intro/recap, navigation…) and must sit inside ad UI in the attached player. A button is clicked only when it is *genuinely available*: connected, not disabled/hidden, real size, centre on the player, not `display:none`/transparent, and not covered by another element. Clicks also require some ad evidence (ad class marker or an ad-only element).
+- **Event-driven**: the ad-zone and while-ad observers plus a narrow attribute observer on the candidate button and its ancestors (reveal by class/style flip) trigger a coalesced scan; the 200 ms ad tick runs a full scan only about once a second as a backstop.
+- **Click ladder with verification**: `.click()`, then a full pointer/mouse event sequence on the same button; max 4 attempts with backoff; each attempt is verified (button gone, ad ended, or new ad). Per-button state prevents duplicate clicks, a reused button in an ad pod is clicked again for the next ad, an unresponsive button is abandoned after 4 attempts, and a global valve (24 clicks/60 s) pauses the engine for 30 s.
+- **`fastForward` toggle**: the previous mute/16x/seek behaviour for unskippable ads can now be switched off independently of `autoSkip`.
+- **Honest statistics**: *Auto-skipped* counts only verified skips (an outcome that overlaps a fast-forward seek is logged as ambiguous and not counted). The popup shows lifetime and "this session" numbers (session = since browser start / extension reload) and a capped activity feed, all written by the service worker under one lock.
+- **Popup redesign** (`popup.html` / `popup.css` / `popup.js`) and toolbar icons.
+
 ## Features
 
-- **Fast-forward auto-skip** – when an ad plays, the video is muted, sped up to 16x and seeked to its end (once the duration is known). Skip buttons are clicked the moment they mount.
+- **Fast-forward auto-skip** – when an ad plays, the video is muted, sped up to 16x and seeked to its end (once the duration is known). Skip buttons are clicked through the v3 skip engine below.
 - **Safe restoration** – your original `muted` and `playbackRate` are saved once per ad cycle and restored when the ad ends, so ad pods don't overwrite them.
 - **Strict ad detection** – an ad counts only when `#movie_player` has `ad-showing` or `ad-interrupting`. The always-present `.video-ads` / `.ytp-ad-module` containers are ignored.
 - **Display ad hiding** – one injected `<style>` hides banners, companion ads, sponsored shelves, in-feed ads and merch shelves.
@@ -27,7 +36,7 @@ A small Manifest V3 Chrome extension for **personal use** (loaded unpacked) that
 
 ## Testing
 
-`node test/run.js [extensionDir] [--perf-only]` loads the unpacked extension into real Chromium (Playwright) against a mock YouTube page (`test/mock.html`, served for `www.youtube.com` via request interception; needs `ffmpeg` and `playwright`). It covers ad fast-forward + restore, DOM-signal-only ads, false-positive guard, anti-adblock dialog vs Share dialog, display-ad hiding, SPA navigation auto-play, user pause, `autoplay=0`, browser autoplay-policy capping, the redirect guard (ad popup closed / ad URL closed / no-ad popup kept / user link kept), toggle, diagnostics and a performance run. **It cannot exercise real YouTube** (not reachable from the dev sandbox): selectors for real ad markup, Shorts, playlists, fullscreen/theater/PiP/captions/quality/speed/shortcuts are preserved by design (nothing touches those controls) but were *not* verified on live YouTube.
+`node test/run.js [extensionDir] [--perf-only]` loads the unpacked extension into real Chromium (Playwright) against a mock YouTube page (`test/mock.html`, served for `www.youtube.com` via request interception; needs `ffmpeg` and `playwright`). It covers the skip engine (delayed/class-flip reveals, disabled/hidden/covered/non-ad buttons, escalation, bounded retries, ad pods, toggles, player replacement, SPA navigation, storage statistics), ad fast-forward + restore, DOM-signal-only ads, false-positive guard, anti-adblock dialog vs Share dialog, display-ad hiding, SPA navigation auto-play, user pause, `autoplay=0`, browser autoplay-policy capping, the redirect guard (ad popup closed / ad URL closed / no-ad popup kept / user link kept), toggle, diagnostics and a performance run. **It cannot exercise real YouTube** (not reachable from the dev sandbox): selectors for real ad markup, Shorts, playlists, fullscreen/theater/PiP/captions/quality/speed/shortcuts are preserved by design (nothing touches those controls) but were *not* verified on live YouTube.
 
 ## Project structure
 
@@ -37,7 +46,8 @@ A small Manifest V3 Chrome extension for **personal use** (loaded unpacked) that
 | `background.js` | Service worker: defaults, DNR ruleset toggle, redirect guard (decision logic is a pure function). |
 | `content.js` | Ad detection, fast-forward, display-ad CSS, enforcement-dialog cleanup. All selectors live in the `CONFIG` object at the top. |
 | `rules.json` | Declarative net request block rules for ad domains and trackers. |
-| `popup.html` / `popup.js` | Toggle switch, live counter, "Reset counter". |
+| `popup.html` / `popup.css` / `popup.js` | Dashboard: status, statistics, settings, activity feed, diagnostics. |
+| `icons/` | Toolbar / store icons. |
 
 State (`enabled`, `counter`) is kept in `chrome.storage.local`, never in service worker variables. Counter writes from the content script are batched (every ~2 s, and on page hide).
 
@@ -64,7 +74,7 @@ Click the toolbar icon to open the popup:
 When YouTube changes its markup, edit the `CONFIG` object at the top of `content.js`:
 
 - **Ads no longer detected** → update `player.selector` and `player.adClasses` (inspect `#movie_player` during an ad and note which class marks the ad state).
-- **Skip button not clicked** → inspect the button during an ad and add its class to `skipButtonSelectors`.
+- **Skip button not clicked** → inspect the button during an ad (`Copy diagnostics` in the popup shows `skip-*` events) and extend `CONFIG.skip.candidateSelectors` / `excludePattern` / `adContainerSelector`.
 - **Display ads reappear** → add the new element/selector to `hiddenSelectors`.
 - **Anti-adblock popup not removed** → update `enforcement.messageSelector` (the element that identifies the modal), plus `dialogSelector`, `backdropSelector` and `scrollLockProps` if needed.
 - **Speed / timing** → tune `adPlaybackRate`, `adTickMs`, `checkThrottleMs`, `counterFlushMs`.
@@ -76,6 +86,7 @@ Network rules are in `rules.json` (standard `urlFilter` syntax). If something on
 - Shorts: ad slots are hidden by CSS but not auto-advanced; the Shorts player has no `ad-showing` class.
 - A user who deliberately clicks "Visit advertiser" during an ad is treated like any ad popup only if the resulting URL is an ad click-through host or no ordinary link was clicked; this is a heuristic.
 - Auto-play cannot override Chrome's autoplay policy (a tab with no prior user interaction may stay paused); that is intentional.
+- Skip clicks are synthetic (`isTrusted=false`). If YouTube ever accepts only trusted clicks, the click cannot succeed from a content script; fast-forward remains the fallback. The skip engine has been verified against a mock player and on the real YouTube page for attach/idle behaviour only — a real skippable ad could not be served in the dev sandbox.
 - Server-side-inserted ads (no client-visible ad state) cannot be detected.
 
 - Server-side ad insertion and YouTube's detection can change at any time and may require selector or logic updates.

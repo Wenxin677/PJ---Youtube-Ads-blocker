@@ -1,12 +1,26 @@
-<!DOCTYPE html><html><head><title>mock youtube</title></head>
+<!DOCTYPE html><html><head><title>mock youtube</title>
+<style>
+  #movie_player { position: relative; width: 640px; height: 360px; background: #000; overflow: hidden; }
+  .html5-video-container { position: absolute; inset: 0; }
+  .html5-video-container video { width: 100%; height: 100%; }
+  /* Like YouTube's overlays: the ad layer ignores the pointer, its controls opt back in. */
+  .video-ads { position: absolute; inset: 0; pointer-events: none; }
+  .video-ads button { pointer-events: auto; }
+  .ytp-skip-ad, .ytp-ad-skip-button-slot { position: absolute; right: 10px; bottom: 60px; }
+  .ytp-hidden-skip { display: none; }
+  .ytp-skip-intro-button { position: absolute; left: 10px; bottom: 60px; }
+  .mock-row { position: absolute; left: 10px; top: 10px; display: flex; gap: 4px; }
+</style>
+</head>
 <body>
 <ytd-app>
-  <ytd-masthead></ytd-masthead>
+  <ytd-masthead><button id="skip-navigation" class="skip-button" aria-label="Skip navigation" data-m="masthead">Skip navigation</button></ytd-masthead>
   <ytd-popup-container></ytd-popup-container>
   <div id="player-wrap">
     <div id="movie_player" class="html5-video-player">
       <div class="html5-video-container"><video class="html5-main-video" playsinline></video></div>
       <div class="video-ads ytp-ad-module"></div>
+      <button class="ytp-skip-intro-button ytp-button" aria-label="Skip intro" data-m="intro">Skip intro</button>
     </div>
   </div>
   <div id="below">
@@ -18,18 +32,34 @@
   <div id="churn"></div>
 </ytd-app>
 <script>
-  const v = document.querySelector('video'), p = document.getElementById('movie_player');
+  let v = document.querySelector('video'), p = document.getElementById('movie_player');
   const base = location.origin;
-  v.src = base + '/content.webm';
-  v.playbackRate = 1.5;                 // the user's own speed — must be restored after ads
-  v.addEventListener('loadedmetadata', () => { v.playbackRate = 1.5; });
+  const keepRate = () => { v.playbackRate = 1.5; };
+  function initVideo() {
+    v.src = base + '/content.webm';
+    v.playbackRate = 1.5;                 // the user's own speed — must be restored after ads
+    v.addEventListener('loadedmetadata', keepRate);
+  }
+  initVideo();
+  const zone = () => p.querySelector('.video-ads');
   const weakEls = [];
+  let podN = 0;
+
+  // Click accounting for every [data-m] control (capture phase, sees .click() and dispatched events alike).
+  document.addEventListener('click', (e) => {
+    const b = e.target && e.target.closest && e.target.closest('[data-m]');
+    if (b) window.mock.clicks[b.dataset.m] = (window.mock.clicks[b.dataset.m] || 0) + 1;
+  }, true);
+
   window.mock = {
-    startAd({ classes = true } = {}) {
+    clicks: {},        // data-m -> click events received
+    effective: {},     // data-m -> clicks the button's own handler accepted
+    latency: {},       // data-m -> [ms from reveal to accepted click]
+    startAd({ classes = true, weak = true } = {}) {
       v.dataset.content = v.src; v.dataset.t = v.currentTime;
       v.src = base + '/ad.webm'; v.play().catch(() => {});
       if (classes) p.classList.add('ad-showing', 'ad-interrupting');
-      for (const c of ['ytp-ad-player-overlay', 'ytp-ad-text']) { const e = document.createElement('div'); e.className = c; document.querySelector('.video-ads').appendChild(e); weakEls.push(e); }
+      if (weak) for (const c of ['ytp-ad-player-overlay', 'ytp-ad-text']) { const e = document.createElement('div'); e.className = c; zone().appendChild(e); weakEls.push(e); }
     },
     endAd({ classes = true } = {}) {
       if (classes) p.classList.remove('ad-showing', 'ad-interrupting');
@@ -37,8 +67,107 @@
       v.src = v.dataset.content; v.addEventListener('loadedmetadata', () => { v.currentTime = Number(v.dataset.t) || 0; }, { once: true });
       v.play().catch(() => {});
     },
-    singleWeakSignal() { const e = document.createElement('div'); e.className = 'ytp-ad-text'; document.querySelector('.video-ads').appendChild(e); weakEls.push(e); },
+    singleWeakSignal() { const e = document.createElement('div'); e.className = 'ytp-ad-text'; zone().appendChild(e); weakEls.push(e); },
     clearWeak() { weakEls.splice(0).forEach((e) => e.remove()); },
+
+    // A skippable ad. variant: 'modern' (.ytp-skip-ad > button.ytp-skip-ad-button, revealed by an inline
+    // style display flip) | 'legacy' (.ytp-ad-skip-button-container > button.ytp-ad-skip-button-modern,
+    // revealed by a class change). behavior: 'normal' (any click skips) | 'sequence' (only a full
+    // pointerdown/mousedown/pointerup/mouseup + click sequence skips) | 'never' (ignores everything).
+    // pod: number of consecutive ads that re-use the SAME button element.
+    skippableAd({ id, variant = 'modern', revealMs = 600, behavior = 'normal', pod = 1, classes = true, weak = true } = {}) {
+      id = id || variant;
+      this.clicks[id] = 0; this.effective[id] = 0; this.latency[id] = [];
+      this.startAd({ classes, weak });
+      let wrapper, btn, reveal, hide;
+      if (variant === 'modern') {
+        wrapper = document.createElement('div');
+        wrapper.className = 'ytp-skip-ad';
+        wrapper.style.display = 'none';
+        wrapper.innerHTML = '<button class="ytp-skip-ad-button" id="skip-button:' + (++podN) + '"><div class="ytp-skip-ad-button__text">Skip</div></button>';
+        btn = wrapper.firstChild;
+        reveal = () => { wrapper.style.display = 'block'; };
+        hide = () => { wrapper.style.display = 'none'; };
+      } else {
+        wrapper = document.createElement('div');
+        wrapper.className = 'ytp-ad-skip-button-slot';
+        wrapper.innerHTML = '<span class="ytp-ad-preview-container">Video will play after ad</span>' +
+          '<span class="ytp-ad-skip-button-container ytp-hidden-skip"><button class="ytp-ad-skip-button-modern ytp-button">Skip</button></span>';
+        const cont = wrapper.querySelector('.ytp-ad-skip-button-container');
+        btn = cont.firstChild;
+        reveal = () => { cont.classList.remove('ytp-hidden-skip'); };
+        hide = () => { cont.classList.add('ytp-hidden-skip'); };
+      }
+      btn.dataset.m = id;
+      zone().appendChild(wrapper);
+      let revealedAt = 0;
+      const doReveal = () => { revealedAt = performance.now(); reveal(); };
+      let remaining = pod;
+      const seen = new Set();
+      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) btn.addEventListener(t, () => seen.add(t));
+      btn.addEventListener('click', () => {
+        if (behavior === 'never') return;
+        if (behavior === 'sequence') {
+          const ok = ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].every((t) => seen.has(t));
+          seen.clear();
+          if (!ok) return;
+        }
+        this.effective[id] += 1;
+        this.latency[id].push(Math.round(performance.now() - revealedAt));
+        hide();
+        remaining -= 1;
+        if (remaining > 0) {             // next ad of the pod: same button, hidden until its countdown ends
+          v.src = base + '/ad.webm?n=' + (pod - remaining + 1); v.play().catch(() => {});
+          setTimeout(doReveal, revealMs);
+        } else {
+          wrapper.remove();
+          this.endAd({ classes });
+        }
+      });
+      setTimeout(doReveal, revealMs);
+      this.current = { id, wrapper, btn };
+      return id;
+    },
+    // Clean up an ad that the extension could not / must not skip.
+    abortAd({ classes = true } = {}) {
+      if (this.current) { this.current.wrapper.remove(); this.current = null; }
+      this.endAd({ classes });
+    },
+
+    // Skip-like controls inside the ad UI that must NEVER be clicked.
+    invalidButtons() {
+      const row = document.createElement('div');
+      row.className = 'mock-row';
+      row.id = 'invalid-row';
+      row.innerHTML =
+        '<button class="ytp-skip-ad-button" disabled data-m="inv-disabled">Skip</button>' +
+        '<button class="ytp-skip-ad-button" aria-disabled="true" data-m="inv-aria">Skip</button>' +
+        '<button class="ytp-skip-ad-button" hidden data-m="inv-hidden">Skip</button>' +
+        '<div class="ytp-skip-ad" style="display:none"><button class="ytp-skip-ad-button" data-m="inv-none">Skip</button></div>' +
+        '<button class="ytp-ad-skip-button" style="width:0;height:0;padding:0;border:0;overflow:hidden" data-m="inv-zero">Skip</button>' +
+        '<button class="ytp-ad-skip-button" style="visibility:hidden" data-m="inv-vis">Skip</button>' +
+        '<button class="ytp-ad-skip-button" style="opacity:0" data-m="inv-opacity">Skip</button>' +
+        '<button class="ytp-ad-skip-button" style="pointer-events:none" data-m="inv-pe">Skip</button>' +
+        '<button class="ytp-ad-skip-button" style="position:absolute;left:2000px" data-m="inv-offplayer">Skip</button>' +
+        '<button class="ytp-ad-button ytp-ad-visit-advertiser-button ytp-ad-skip-cta" aria-label="Visit advertiser" data-m="inv-visit">Visit advertiser</button>' +
+        '<button class="ytp-ad-overlay-close-button" data-m="inv-close">x</button>';
+      zone().appendChild(row);
+      return [...row.querySelectorAll('[data-m]')].map((b) => b.dataset.m);
+    },
+    removeInvalid() { const r = document.getElementById('invalid-row'); if (r) r.remove(); },
+    totalClicks(prefix) { return Object.entries(this.clicks).filter(([k]) => !prefix || k.startsWith(prefix)).reduce((a, [, n]) => a + n, 0); },
+
+    // YouTube sometimes swaps the whole player element.
+    replacePlayer() {
+      const wrap = document.getElementById('player-wrap');
+      wrap.innerHTML = '<div id="movie_player" class="html5-video-player"><div class="html5-video-container"><video class="html5-main-video" playsinline></video></div>' +
+        '<div class="video-ads ytp-ad-module"></div><button class="ytp-skip-intro-button ytp-button" aria-label="Skip intro" data-m="intro">Skip intro</button></div>';
+      p = document.getElementById('movie_player');
+      v = p.querySelector('video');
+      initVideo();
+      v.play().catch(() => {});
+    },
+
     addDialogs() {
       const host = document.querySelector('ytd-popup-container');
       host.insertAdjacentHTML('beforeend', '<tp-yt-paper-dialog id="enf"><ytd-enforcement-message-view-model>Ad blockers violate</ytd-enforcement-message-view-model></tp-yt-paper-dialog><tp-yt-paper-dialog id="share-dialog">Share</tp-yt-paper-dialog><tp-yt-iron-overlay-backdrop></tp-yt-iron-overlay-backdrop>');
@@ -53,7 +182,7 @@
       v.pause(); v.src = base + '/content.webm'; v.load();
       document.dispatchEvent(new Event('yt-navigate-finish'));
     },
-    state() { return { muted: v.muted, rate: v.playbackRate, time: v.currentTime, duration: v.duration, paused: v.paused }; },
+    state() { return { muted: v.muted, rate: v.playbackRate, time: v.currentTime, duration: v.duration, paused: v.paused, src: v.src.replace(base, '') }; },
     churn(ms) {
       const host = document.getElementById('churn'); const end = performance.now() + ms;
       (function tick() { for (let i = 0; i < 40; i++) { const e = document.createElement('div'); e.textContent = i; host.appendChild(e); if (host.childNodes.length > 200) host.firstChild.remove(); }

@@ -4,7 +4,22 @@
 // All listeners are registered synchronously at top level so the worker wakes for them.
 
 const RULESET_ID = 'youtube_ad_rules';
-const DEFAULTS = { enabled: true, counter: 0, autoplay: true, redirectGuard: true, blockedTabs: 0 };
+const DEFAULTS = {
+  enabled: true, autoplay: true, redirectGuard: true,
+  autoSkip: true,        // click a verified, visible, enabled Skip Ad button
+  fastForward: true,     // mute + 16x + seek-to-end for ads
+  counter: 0,            // ads detected
+  skipped: 0,            // verified Skip Ad button clicks
+  fastForwarded: 0,      // ads that were fast-forwarded
+  blockedTabs: 0,        // ad popup tabs closed
+};
+const STAT_KEYS = ['counter', 'skipped', 'fastForwarded', 'blockedTabs'];
+const ACTIVITY_MAX = 12;
+// Activity kinds the content script may report -> the stat (if any) each one increments.
+const ACTIVITY_KINDS = {
+  'ad-detected': null, 'skip-detected': null, 'skipped': 'skipped', 'skip-failed': null,
+  'fast-forwarded': 'fastForwarded', 'ad-ended': null, 'tab-closed': null,
+};
 
 const AD_RECENT_MS = 6000;        // an ad that ended this recently still counts as "ad active"
 const USER_LINK_MS = 2500;        // a trusted link click this close to a tab opening => user intent
@@ -50,12 +65,25 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
   if (Object.keys(missing).length) await chrome.storage.local.set(missing);
   await syncRuleset(stored.enabled !== false);
+  await markSessionStart();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   const { enabled } = await chrome.storage.local.get({ enabled: DEFAULTS.enabled });
   await syncRuleset(enabled !== false);
+  await markSessionStart();
 });
+
+// "This session" statistics = current value minus this snapshot (taken when the browser starts
+// or the extension is installed / updated / reloaded). Nothing is estimated.
+function markSessionStart() {
+  return withLock(async () => {
+    const cur = await chrome.storage.local.get(STAT_KEYS);
+    const sessionBase = {};
+    for (const k of STAT_KEYS) sessionBase[k] = Number(cur[k]) || 0;
+    await chrome.storage.local.set({ sessionBase });
+  });
+}
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.enabled) syncRuleset(changes.enabled.newValue !== false);
@@ -118,8 +146,25 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
     patchTabState(tabId, msg.active ? { adActive: true, adAt: Date.now() } : { adActive: false, adEnd: Date.now() });
   } else if (msg.type === 'user-link') {
     patchTabState(tabId, { linkAt: Date.now() });
+  } else if (msg.type === 'activity') {
+    recordActivity(msg.kind).catch(() => {});
   }
 });
+
+// Append to the capped activity feed and bump the matching statistic, atomically (one lock) so
+// concurrent tabs never lose an update. Unknown kinds are ignored.
+function recordActivity(kind) {
+  if (typeof kind !== 'string' || !Object.prototype.hasOwnProperty.call(ACTIVITY_KINDS, kind)) return Promise.resolve();
+  return withLock(async () => {
+    const stat = ACTIVITY_KINDS[kind];
+    const cur = await chrome.storage.local.get(['activity', ...(stat ? [stat] : [])]);
+    const activity = Array.isArray(cur.activity) ? cur.activity : [];
+    activity.push({ t: Date.now(), kind });
+    const patch = { activity: activity.slice(-ACTIVITY_MAX) };
+    if (stat) patch[stat] = (Number(cur[stat]) || 0) + 1;
+    await chrome.storage.local.set(patch);
+  });
+}
 
 async function addLog(entry) {
   const { redirectLog = [] } = await chrome.storage.local.get('redirectLog');
@@ -163,6 +208,7 @@ async function evaluateCandidateLocked(tabId, url) {
     const { blockedTabs = 0 } = await chrome.storage.local.get('blockedTabs');
     await chrome.storage.local.set({ blockedTabs: blockedTabs + 1 });
     await addLog({ action: 'closed', host: hostOf(url) });
+    recordActivity('tab-closed').catch(() => {});
     try { await chrome.tabs.update(cand.opener, { active: true }); } catch (_) { /* opener gone */ }
   } catch (_) { /* tab already closed */ }
 }

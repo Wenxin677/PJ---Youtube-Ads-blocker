@@ -10,7 +10,10 @@
   // When YouTube changes its markup, this is the only place to edit.
   // ---------------------------------------------------------------------------
   const CONFIG = {
-    storageKeys: { enabled: 'enabled', counter: 'counter', autoplay: 'autoplay', redirectGuard: 'redirectGuard' },
+    storageKeys: {
+      enabled: 'enabled', counter: 'counter', autoplay: 'autoplay', redirectGuard: 'redirectGuard',
+      autoSkip: 'autoSkip', fastForward: 'fastForward',
+    },
 
     player: {
       selector: '#movie_player',
@@ -38,12 +41,42 @@
       adSignalThreshold: 2,
     },
 
-    skipButtonSelectors: [
-      '.ytp-skip-ad-button',
-      '.ytp-ad-skip-button-modern',
-      '.ytp-ad-skip-button',
-      '.ytp-ad-overlay-close-button', // banner / overlay ads
-    ],
+    // Automatic Skip-button engine. Discovery is language-independent (classes / ids / aria),
+    // every hit is normalised to its real button, and only buttons that sit inside the ad UI of the
+    // attached player AND are genuinely clickable (visible, enabled, on-screen) are ever clicked.
+    skip: {
+      candidateSelectors: [
+        '[class*="skip-button"]',              // ytp-ad-skip-button, ytp-skip-ad-button, ...-container/-slot wrappers
+        '[class*="skip-ad"]',                  // ytp-skip-ad wrapper (modern), ytp-skip-ad-button
+        '[class*="ad-skip"]',                  // ytp-ad-skip-button-modern / -container / -slot
+        '[id^="skip-button"]',                 // <button id="skip-button:N">
+        'button[aria-label*="skip" i]',
+        '[role="button"][aria-label*="skip" i]',
+      ],
+      buttonSelector: 'button, [role="button"]',
+      // A wrapper without a button inside is only clicked itself if one of its class tokens looks like a skip button.
+      buttonClassToken: /^[\w-]*skip[\w-]*-button$/i,
+      // The button's parent chain must contain one of these (and it must be inside the attached player).
+      adContainerSelector: '.video-ads, .ytp-ad-module, .ytp-ad-player-overlay, .ytp-ad-player-overlay-layout, [class*="ytp-ad-"]',
+      // Matched against the button's own id / class / aria-label / title / text: never click these.
+      excludePattern: /visit|advertiser|close|mute|\binfo\b|survey|why[\s_-]*this|report|feedback|menu|intro|recap|navigation|chapter/i,
+      maxTextLen: 80,
+      minSizePx: 4,
+      styleWalkDepth: 10,      // getComputedStyle walk from the button towards the player
+      minOpacity: 0.1,
+      scheduleDelayMs: 50,     // coalesce observer bursts into one scan
+      frameFallbackMs: 100,    // rAF may never fire in a background tab
+      maxAttempts: 4,          // per button appearance; attempts alternate .click() / full pointer+mouse sequence
+      backoffMs: [0, 300, 800, 1500],
+      minClickGapMs: 250,
+      verifyMs: 400,           // look again this long after a click
+      maxClicksPerMinute: 24,  // global safety valve
+      backstopMs: 1000,        // ad-tick backstop scan interval (observers are the primary trigger)
+      pauseMs: 30000,          // ...after which skipping pauses this long
+      watchDepth: 10,          // attribute-watch the candidate and its ancestors up to the player
+      maxWatched: 30,
+      watchAttributes: ['class', 'style', 'hidden', 'aria-hidden', 'aria-disabled', 'disabled'],
+    },
 
     // Display ads hidden through one injected <style>.
     hiddenSelectors: [
@@ -113,13 +146,15 @@
   // ---------------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------------
-  const prefs = { enabled: true, autoplay: true, redirectGuard: true };
+  // autoSkip: click verified Skip buttons. fastForward: mute / 16x / seek-to-end during ads.
+  const prefs = { enabled: true, autoplay: true, redirectGuard: true, autoSkip: true, fastForward: true };
   let started = false;
   let rootObserver = null;      // only alive while the player or popup host has not been found yet
   let playerObserver = null;    // #movie_player class attribute only
   let parentObserver = null;    // direct children of the player's parent (detects player replacement)
   let popupObserver = null;     // direct children of ytd-popup-container (anti-adblock dialog)
   let adObserver = null;        // only active during an ad: catches skip buttons as they mount
+  let zoneEl = null;            // the .video-ads element currently observed by adZoneObserver
   let adZoneObserver = null;    // the small .video-ads subtree: catches ad DOM mounting even if class markers change
   let zoneTimer = null;
   let player = null;
@@ -134,6 +169,9 @@
   let flushTimer = null;
   let degradedUntil = 0;
   let errorStamps = [];
+  let lastBackstopAt = 0;       // last time the ad tick ran the skip-scan backstop
+  let lastSeekAt = 0;           // last time fastForwardAd seeked (makes a skip outcome ambiguous)
+  let ffSentThisCycle = false;  // 'fast-forwarded' activity sent once per ad cycle
   const diag = [];
 
   // ---------------------------------------------------------------------------
@@ -159,7 +197,7 @@
         degradedUntil = now + CONFIG.degradedCooldownMs;
         log('degraded', 'too many errors; player handed back');
         enterDegraded();
-        setTimeout(() => { if (started) { scheduleCheck(); evaluateAdState(); } }, CONFIG.degradedCooldownMs + 100);
+        setTimeout(() => { if (started) { scheduleCheck(); evaluateAdState(); skipEngine.schedule(); } }, CONFIG.degradedCooldownMs + 100);
       }
       return undefined;
     }
@@ -168,6 +206,7 @@
   function enterDegraded() {
     try {
       if (adShowing) { adShowing = false; stopAdLoop(); }
+      skipEngine.reset('degraded');
       restorePlayback();
       removeStyle();
     } catch (_) { /* nothing left to do */ }
@@ -240,21 +279,15 @@
   // ---------------------------------------------------------------------------
   // Ad fast-forward
   // ---------------------------------------------------------------------------
-  function clickSkipButtons() {
-    safe('skip', () => {
-      if (!player) return;
-      for (const selector of CONFIG.skipButtonSelectors) {
-        player.querySelectorAll(selector).forEach((btn) => btn.click());
-      }
-    });
-  }
-
   // Runs on ad start and then every adTickMs while the ad is showing.
   function fastForwardAd() {
     safe('ffwd', () => {
       // Re-verify on every tick: if the signals vanished we must give the video back immediately.
       if (!detectAd().ad) { evaluateAdState(); return; }
+      // Backstop only (the engine is observer-driven): a full scan about once a second, not every tick.
+      if (Date.now() - lastBackstopAt >= CONFIG.skip.backstopMs) { lastBackstopAt = Date.now(); skipEngine.scan(); }
       if (Date.now() - adSince > CONFIG.maxAdLoopMs) { watchdogRelease(); return; }
+      if (!prefs.fastForward) return;
 
       const video = getVideo();
       if (video) {
@@ -273,11 +306,355 @@
             Number.isFinite(d) && d > 0 && d <= CONFIG.maxAdDurationSec &&
             video.currentTime < d - CONFIG.seekEpsilonSec) {
           video.currentTime = d;
+          lastSeekAt = Date.now();
+          if (!ffSentThisCycle) { ffSentThisCycle = true; send({ type: 'activity', kind: 'fast-forwarded' }); }
         }
       }
-      clickSkipButtons();
     });
   }
+
+  // ---------------------------------------------------------------------------
+  // Skip engine — clicks YouTube's Skip button as soon as it is genuinely available.
+  //  - discovery: CONFIG.skip.candidateSelectors inside the attached player, normalised to the real
+  //    button, deduped, exclusion pattern, must live inside ad UI
+  //  - availability: connected, enabled, not hidden, real size, centre inside the player, visible styles
+  //  - triggers: ad-zone / ad observers + a narrow attribute observer on the candidates and their
+  //    ancestors (reveal by class/style flip); the 200 ms ad tick is only a backstop
+  //  - click ladder: .click() then a full pointer/mouse sequence on the same element, alternating,
+  //    bounded attempts with backoff, each verified ~400 ms later; global rate valve
+  //  - only a verified success counts; a success overlapping a fast-forward seek is "ambiguous"
+  // ---------------------------------------------------------------------------
+  const skipEngine = (() => {
+    const S = CONFIG.skip;
+    const states = new Map();   // button -> { attempts, lastAt, pending, verifyTimer, detectedSent, exhausted }
+    const timers = new Set();
+    let gen = 0;                // bumped on reset; stale frame callbacks compare against it
+    let scheduled = null;
+    let pauseTimer = null;
+    let attrObserver = null;
+    let watched = [];
+    let lastCandidates = [];
+    let clickStamps = [];
+    let pausedUntil = 0;
+    let candidateQuery = null;
+    const stats = { clicks: 0, skipped: 0, failed: 0, ambiguous: 0 };
+
+    function later(fn, ms) {
+      const id = setTimeout(() => { timers.delete(id); fn(); }, ms);
+      timers.add(id);
+      return id;
+    }
+    function cancel(id) { if (id) { clearTimeout(id); timers.delete(id); } }
+
+    // Next animation frame (re-verification point before a click); timer fallback for hidden tabs.
+    function nextFrame(fn) {
+      const g = gen;
+      let done = false;
+      const run = () => { if (done) return; done = true; if (g === gen) fn(); };
+      if (!document.hidden && typeof requestAnimationFrame === 'function') {
+        try { requestAnimationFrame(run); } catch (_) { /* fall through to the timer */ }
+        later(run, S.frameFallbackMs);
+      } else {
+        later(run, 0);
+      }
+    }
+
+    function active() {
+      return started && prefs.enabled && prefs.autoSkip && !isDegraded() && !!player && player.isConnected;
+    }
+
+    // Some evidence that an ad is on screen: the strong class markers, or at least one ad-only element.
+    // (Fewer than the 2 needed to start fast-forwarding: a Skip control is itself ad-only UI, but a lone
+    // leftover element in the always-present .video-ads container must never be clicked.)
+    function adEvidence() {
+      const d = detectAd();
+      return d.ad || d.strong || d.weak >= 1;
+    }
+
+    // Validate each selector once so one unsupported selector can't disable discovery.
+    function query() {
+      if (candidateQuery === null) {
+        candidateQuery = S.candidateSelectors.filter((sel) => {
+          try { document.createDocumentFragment().querySelector(sel); return true; } catch (_) { log('skip-bad-selector', sel); return false; }
+        }).join(', ');
+      }
+      return candidateQuery;
+    }
+
+    function classOf(el) {
+      const c = el.getAttribute && el.getAttribute('class');
+      return c || '';
+    }
+
+    function normalise(hit) {
+      let btn = hit.closest(S.buttonSelector);
+      if (btn && !player.contains(btn)) btn = null;
+      if (!btn) btn = hit.querySelector(S.buttonSelector);
+      if (!btn && classOf(hit).split(/\s+/).some((t) => S.buttonClassToken.test(t))) btn = hit;
+      return btn;
+    }
+
+    function excluded(btn) {
+      const text = [btn.id, classOf(btn), btn.getAttribute('aria-label'), btn.getAttribute('title'),
+        (btn.textContent || '').trim().slice(0, S.maxTextLen)].join(' ');
+      return S.excludePattern.test(text);
+    }
+
+    function inAdContainer(btn) {
+      const parent = btn.parentElement;
+      const c = parent && parent.closest(S.adContainerSelector);
+      return !!c && c !== player && player.contains(c);
+    }
+
+    function isCandidate(btn) {
+      return !!player && btn.isConnected && player.contains(btn) && !excluded(btn) && inAdContainer(btn);
+    }
+
+    function discover() {
+      const sel = query();
+      if (!sel || !player) return [];
+      const out = [];
+      const seen = new Set();
+      player.querySelectorAll(sel).forEach((hit) => {
+        const btn = normalise(hit);
+        if (!btn || seen.has(btn)) return;
+        seen.add(btn);
+        if (isCandidate(btn)) out.push(btn);
+      });
+      return out;
+    }
+
+    // "Genuinely available": enabled, not hidden, real size, centre on the player, visible styles.
+    function isAvailable(btn) {
+      if (!btn || !btn.isConnected || !player || !player.contains(btn)) return false;
+      if (btn.disabled || btn.hasAttribute('disabled') || btn.getAttribute('aria-disabled') === 'true' ||
+          btn.hidden || btn.getAttribute('aria-hidden') === 'true') return false;
+      const r = btn.getBoundingClientRect();
+      if (r.width < S.minSizePx || r.height < S.minSizePx) return false;
+      const pr = player.getBoundingClientRect();
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if (cx < pr.left || cx > pr.right || cy < pr.top || cy > pr.bottom) return false;
+      // Not covered by something else: the topmost element at its centre must be the button (or inside it).
+      const top = document.elementFromPoint(cx, cy);
+      if (top && top !== btn && !btn.contains(top)) return false;
+      let opacity = 1;
+      let el = btn;
+      for (let i = 0; el && i < S.styleWalkDepth; i++) {
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none') return false;
+        opacity *= parseFloat(cs.opacity);
+        if (opacity < S.minOpacity) return false;
+        if (el === btn) {
+          // visibility / pointer-events are inherited (and overridable by children): the button's
+          // own computed value is the effective one.
+          if (cs.visibility !== 'visible' || cs.pointerEvents === 'none') return false;
+        }
+        if (el === player) break;
+        el = el.parentElement;
+      }
+      return true;
+    }
+
+    function describe(btn) {
+      return (btn.tagName || '').toLowerCase() + (btn.id ? '#' + btn.id : '') + '.' + classOf(btn).trim().split(/\s+/).join('.');
+    }
+
+    function mediaSig() {
+      const v = getVideo();
+      return v ? (v.currentSrc || v.src || '') : '';
+    }
+
+    // Attribute-watch candidates + ancestors (not the player, not the ad progress bar) so a reveal by a
+    // class/style/hidden flip triggers a scan without observing the whole ad subtree.
+    function syncWatchers(cands) {
+      const els = [];
+      for (const btn of cands) {
+        let el = btn;
+        for (let n = 0; el && el !== player && n < S.watchDepth && els.length < S.maxWatched; n++) {
+          if (!els.includes(el)) els.push(el);
+          el = el.parentElement;
+        }
+        if (els.length >= S.maxWatched) break;
+      }
+      if (els.length === watched.length && els.every((e, i) => e === watched[i])) return;
+      unwatch();
+      if (!els.length) return;
+      if (!attrObserver) attrObserver = new MutationObserver(schedule);
+      for (const el of els) {
+        try { attrObserver.observe(el, { attributes: true, attributeFilter: S.watchAttributes }); } catch (_) { /* never throw */ }
+      }
+      watched = els;
+    }
+
+    function unwatch() {
+      if (attrObserver) attrObserver.disconnect();
+      watched = [];
+    }
+
+    function schedule() {
+      if (scheduled || !active()) return;
+      scheduled = later(() => { scheduled = null; scan(); }, S.scheduleDelayMs);
+    }
+
+    function budgetOk() {
+      const now = Date.now();
+      if (now < pausedUntil) return false;
+      clickStamps = clickStamps.filter((t) => now - t < 60000);
+      if (clickStamps.length < S.maxClicksPerMinute) return true;
+      pausedUntil = now + S.pauseMs;
+      log('skip-paused', clickStamps.length + ' clicks in 60s; pausing ' + S.pauseMs + 'ms');
+      cancel(pauseTimer);
+      pauseTimer = later(() => { pauseTimer = null; schedule(); }, S.pauseMs + 50);
+      return false;
+    }
+
+    function exhaust(btn, st) {
+      st.exhausted = true;
+      stats.failed += 1;
+      log('skip-failed', describe(btn) + ' after ' + st.attempts + ' attempts');
+      send({ type: 'activity', kind: 'skip-failed' });
+    }
+
+    function dispatchSequence(btn) {
+      const r = btn.getBoundingClientRect();
+      const base = { bubbles: true, cancelable: true, composed: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0 };
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+        const down = /down$/.test(type);
+        const init = Object.assign({}, base, { buttons: down ? 1 : 0 });
+        let ev;
+        if (type.startsWith('pointer') && typeof PointerEvent === 'function') {
+          ev = new PointerEvent(type, Object.assign(init, { pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+        } else {
+          ev = new MouseEvent(type, init);
+        }
+        btn.dispatchEvent(ev);
+      }
+    }
+
+    function attempt(btn, st) {
+      safe('skip-click', () => {
+        st.pending = false;
+        if (states.get(btn) !== st || !active() || !adEvidence()) return;
+        // Re-verify right before clicking: never click something that is no longer a valid, available candidate.
+        if (!isCandidate(btn) || !isAvailable(btn)) { states.delete(btn); return; }
+        if (!budgetOk()) return;
+        st.attempts += 1;
+        st.lastAt = Date.now();
+        clickStamps.push(st.lastAt);
+        stats.clicks += 1;
+        const ctx = { sig: mediaSig(), wasAd: detectAd().ad };
+        const mode = st.attempts % 2 === 1 ? 'click' : 'sequence';
+        log('skip-click', '#' + st.attempts + ' ' + mode + ' ' + describe(btn));
+        if (mode === 'click') btn.click(); else dispatchSequence(btn);
+        st.verifyTimer = later(() => { st.verifyTimer = null; verify(btn, st, ctx); }, S.verifyMs);
+      });
+    }
+
+    function verify(btn, st, ctx) {
+      safe('skip-verify', () => {
+        if (states.get(btn) !== st) return;
+        const gone = !btn.isConnected || !isAvailable(btn);
+        const adEnded = ctx.wasAd && !detectAd().ad;
+        const newAd = !!ctx.sig && mediaSig() !== ctx.sig;
+        if (gone || adEnded || newAd) {
+          states.delete(btn); // a reused element (ad pod) can be clicked again for the next ad
+          if (lastSeekAt && lastSeekAt >= st.lastAt - S.verifyMs) {
+            stats.ambiguous += 1;
+            log('skip-ambiguous', 'fast-forward seek overlapped attempt #' + st.attempts);
+          } else {
+            stats.skipped += 1;
+            log('skip-ok', '#' + st.attempts + (gone ? ' button-gone' : adEnded ? ' ad-ended' : ' new-ad'));
+            send({ type: 'activity', kind: 'skipped' });
+          }
+        } else if (st.attempts >= S.maxAttempts) {
+          exhaust(btn, st);
+        }
+        schedule(); // next attempt (with backoff) or the next ad's button
+      });
+    }
+
+    function consider(btn, now) {
+      let st = states.get(btn);
+      if (!isAvailable(btn)) {
+        // Became / still unavailable: forget it (also lifts "exhausted"), unless a click is in flight.
+        if (st && !st.pending && !st.verifyTimer) states.delete(btn);
+        return;
+      }
+      if (!st) {
+        st = { attempts: 0, lastAt: 0, pending: false, verifyTimer: null, detectedSent: false, exhausted: false };
+        states.set(btn, st);
+      }
+      if (!st.detectedSent) {
+        st.detectedSent = true;
+        log('skip-detected', describe(btn));
+        send({ type: 'activity', kind: 'skip-detected' });
+      }
+      if (st.exhausted || st.pending || st.verifyTimer) return;
+      if (st.attempts >= S.maxAttempts) { exhaust(btn, st); return; }
+      const backoff = S.backoffMs[Math.min(st.attempts, S.backoffMs.length - 1)];
+      const due = st.attempts === 0 ? now : Math.max(st.lastAt + backoff, st.lastAt + S.minClickGapMs);
+      st.pending = true;
+      later(() => nextFrame(() => attempt(btn, st)), Math.max(0, due - now));
+    }
+
+    function scan() {
+      if (!active()) return;
+      if (!adEvidence()) {            // no ad on screen: nothing to watch, nothing to click
+        if (lastCandidates.length || watched.length) { lastCandidates = []; unwatch(); }
+        return;
+      }
+      safe('skip-scan', () => {
+        const now = Date.now();
+        if (now < pausedUntil) return;
+        const cands = discover();
+        lastCandidates = cands;
+        syncWatchers(cands);
+        const set = new Set(cands);
+        for (const [btn, st] of states) {
+          if (!set.has(btn) && !st.pending && !st.verifyTimer) states.delete(btn);
+        }
+        for (const btn of cands) consider(btn, now);
+      });
+    }
+
+    // Drop all per-button state, timers and the attribute observer.
+    function reset(reason) {
+      gen += 1;
+      timers.forEach(clearTimeout);
+      timers.clear();
+      scheduled = null;
+      pauseTimer = null;
+      states.clear();
+      lastCandidates = [];
+      unwatch();
+      if (reason) log('skip-reset', reason);
+    }
+
+    return {
+      schedule,
+      scan,
+      reset,
+      onAdStart() { schedule(); },
+      // Ad over: stop attribute-watching (re-armed by the next scan if skip markup remains);
+      // in-flight verifications are kept so the click that ended the ad is still counted.
+      onAdEnd() {
+        unwatch();
+        for (const [btn, st] of states) if (!st.pending && !st.verifyTimer) states.delete(btn);
+      },
+      diag() {
+        let available = 0, exhausted = 0;
+        try {
+          lastCandidates.forEach((b) => { if (isAvailable(b)) available += 1; });
+          states.forEach((st) => { if (st.exhausted) exhausted += 1; });
+        } catch (_) { /* never throw */ }
+        return {
+          candidates: lastCandidates.length, available, exhausted,
+          pausedUntil: pausedUntil > Date.now() ? pausedUntil : 0,
+          watched: watched.length, ...stats,
+        };
+      },
+    };
+  })();
 
   function watchdogRelease() {
     log('watchdog', 'ad state lasted > ' + CONFIG.maxAdLoopMs + 'ms; treating as false positive');
@@ -317,22 +694,28 @@
   // Called whenever the player's class attribute (or its ad DOM) may have changed.
   function evaluateAdState() {
     safe('evaluate', () => {
+      ensureZone();
       const blocked = isDegraded() || Date.now() < adCooldownUntil;
       const showing = !blocked && detectAd().ad;
       if (showing && !adShowing) {            // not-showing -> showing: one new ad cycle
         adShowing = true;
         adSince = Date.now();
+        ffSentThisCycle = false;
         countSkip();
         log('ad-start');
         send({ type: 'ad-state', active: true });
+        send({ type: 'activity', kind: 'ad-detected' });
         startAdLoop();
+        skipEngine.onAdStart();
       } else if (!showing && adShowing) {     // showing -> not-showing: give the video back
         adShowing = false;
         stopAdLoop();
         const wasPlaying = saved ? saved.wasPlaying : false;
         restorePlayback();
+        skipEngine.onAdEnd();
         log('ad-end');
         send({ type: 'ad-state', active: false });
+        send({ type: 'activity', kind: 'ad-ended' });
         if (wasPlaying) autoplay.afterAd();
       }
     });
@@ -540,20 +923,38 @@
     playerObserver.disconnect();
     parentObserver.disconnect();
     adZoneObserver.disconnect();
-    if (adShowing) { adShowing = false; stopAdLoop(); send({ type: 'ad-state', active: false }); }
+    zoneEl = null;
+    skipEngine.reset(found ? 'player-attached' : 'player-lost');
+    if (adShowing) {
+      adShowing = false; stopAdLoop();
+      send({ type: 'ad-state', active: false });
+      send({ type: 'activity', kind: 'ad-ended' });
+    }
     restorePlayback();
     player = found;
     if (!player) return;
     try {
       playerObserver.observe(player, { attributes: true, attributeFilter: ['class'] });
       if (player.parentElement) parentObserver.observe(player.parentElement, { childList: true });
-      const zone = player.querySelector(CONFIG.player.adZoneSelector);
-      if (zone) adZoneObserver.observe(zone, { childList: true, subtree: true });
-      else log('ad-zone-missing', 'weak-signal fallback unavailable; class signal still works');
     } catch (_) { /* never throw */ }
+    zoneEl = null;
+    ensureZone();
     log('player-attached', player.id || player.className);
     evaluateAdState();
+    skipEngine.schedule();
     autoplay.arm();
+  }
+
+  // YouTube mounts (and sometimes replaces) the .video-ads container after the player itself:
+  // (re)attach the zone observer lazily, cheaply, whenever the ad state is evaluated.
+  function ensureZone() {
+    try {
+      if (!player || !adZoneObserver) return;
+      if (zoneEl && zoneEl.isConnected && player.contains(zoneEl)) return;
+      adZoneObserver.disconnect();
+      zoneEl = player.querySelector(CONFIG.player.adZoneSelector);
+      if (zoneEl) { adZoneObserver.observe(zoneEl, { childList: true, subtree: true }); log('ad-zone-attached'); }
+    } catch (_) { zoneEl = null; }
   }
 
   function attachPopupHost(found) {
@@ -598,6 +999,8 @@
   function onNavigate() {
     // A soft navigation: re-check right away (cheap) and re-arm autoplay for the new video.
     scheduleCheck();
+    skipEngine.reset('navigate');
+    skipEngine.schedule();
     if (player) autoplay.arm();
   }
 
@@ -610,11 +1013,12 @@
     playerObserver = new MutationObserver(evaluateAdState);
     parentObserver = new MutationObserver(scheduleCheck);
     adZoneObserver = new MutationObserver(() => {
+      skipEngine.schedule();               // a skip button may have mounted (coalesced inside the engine)
       if (zoneTimer) return;               // coalesce bursts of ad-DOM mutations
       zoneTimer = setTimeout(() => { zoneTimer = null; evaluateAdState(); }, 100);
     });
     popupObserver = new MutationObserver(handleEnforcement);
-    adObserver = new MutationObserver(() => { clickSkipButtons(); evaluateAdState(); });
+    adObserver = new MutationObserver(() => { skipEngine.schedule(); evaluateAdState(); });
     armRootObserver();
     CONFIG.navigationEvents.forEach((ev) => document.addEventListener(ev, onNavigate));
     document.addEventListener('pointerdown', autoplay.onTrustedInput, true);
@@ -630,13 +1034,18 @@
     if (zoneTimer) { clearTimeout(zoneTimer); zoneTimer = null; }
     [rootObserver, playerObserver, parentObserver, adZoneObserver, popupObserver, adObserver].forEach((o) => o && o.disconnect());
     rootObserver = null;
+    zoneEl = null;
     CONFIG.navigationEvents.forEach((ev) => document.removeEventListener(ev, onNavigate));
     document.removeEventListener('pointerdown', autoplay.onTrustedInput, true);
     document.removeEventListener('keydown', autoplay.onTrustedInput, true);
     ['click', 'auxclick', 'contextmenu', 'keydown'].forEach((ev) => document.removeEventListener(ev, onLinkClick, true));
-    if (adShowing) send({ type: 'ad-state', active: false });
+    if (adShowing) {
+      send({ type: 'ad-state', active: false });
+      send({ type: 'activity', kind: 'ad-ended' });
+    }
     adShowing = false;
     stopAdLoop();
+    skipEngine.reset();
     restorePlayback();
     autoplay.disarm();
     player = null;
@@ -670,11 +1079,15 @@
   // ---------------------------------------------------------------------------
   try {
     const K = CONFIG.storageKeys;
-    chrome.storage.local.get({ [K.enabled]: true, [K.autoplay]: true, [K.redirectGuard]: true })
+    chrome.storage.local.get({
+      [K.enabled]: true, [K.autoplay]: true, [K.redirectGuard]: true, [K.autoSkip]: true, [K.fastForward]: true,
+    })
       .then((res) => {
         prefs.enabled = res[K.enabled] !== false;
         prefs.autoplay = res[K.autoplay] !== false;
         prefs.redirectGuard = res[K.redirectGuard] !== false;
+        prefs.autoSkip = res[K.autoSkip] !== false;
+        prefs.fastForward = res[K.fastForward] !== false;
         apply();
       })
       .catch(() => apply());
@@ -682,6 +1095,15 @@
       if (area !== 'local') return;
       if (changes[K.autoplay]) prefs.autoplay = changes[K.autoplay].newValue !== false;
       if (changes[K.redirectGuard]) prefs.redirectGuard = changes[K.redirectGuard].newValue !== false;
+      if (changes[K.autoSkip]) {
+        prefs.autoSkip = changes[K.autoSkip].newValue !== false;
+        safe('pref-autoskip', () => { if (prefs.autoSkip) skipEngine.schedule(); else skipEngine.reset('auto-skip off'); });
+      }
+      if (changes[K.fastForward]) {
+        prefs.fastForward = changes[K.fastForward].newValue !== false;
+        // Turned off mid-ad: hand the user's mute / speed back right away.
+        if (!prefs.fastForward) restorePlayback();
+      }
       if (changes[K.enabled]) { prefs.enabled = changes[K.enabled].newValue !== false; apply(); }
     });
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -689,6 +1111,7 @@
         sendResponse({
           url: location.pathname,
           started, adShowing, degraded: isDegraded(), player: !!player,
+          autoSkip: prefs.autoSkip, fastForward: prefs.fastForward, skip: skipEngine.diag(),
           errors: errorStamps.length, log: diag.slice(-CONFIG.diagMax),
         });
       }
