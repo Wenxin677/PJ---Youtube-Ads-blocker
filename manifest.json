@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "YouTube Ad Skipper",
-  "version": "2.0.0",
-  "description": "Personal-use YouTube ad skipper: safely fast-forwards in-video ads, hides display ads, blocks ad-network requests, auto-plays videos and closes ad popup tabs.",
+  "version": "3.0.0",
+  "description": "Personal-use YouTube ad skipper: automatically clicks Skip Ad when it becomes available, fast-forwards other in-video ads, hides display ads, blocks ad-network requests and closes ad popup tabs.",
   "minimum_chrome_version": "110",
   "permissions": [
     "declarativeNetRequest",
@@ -16,8 +16,18 @@
   "background": {
     "service_worker": "background.js"
   },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "action": {
     "default_title": "YouTube Ad Skipper",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    },
     "default_popup": "popup.html"
   },
   "content_scripts": [
