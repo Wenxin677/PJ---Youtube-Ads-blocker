@@ -42,7 +42,7 @@ A small Manifest V3 Chrome extension for **personal use** (loaded unpacked) that
 
 | File | Purpose |
 | --- | --- |
-| `manifest.json` | MV3 manifest. Permissions: `declarativeNetRequest`, `storage`, `tabs` (redirect guard only). |
+| `manifest.json` | MV3 manifest. Permissions: `declarativeNetRequest`, `storage`, `tabs` (redirect guard only), `debugger` (real trusted click on a Skip button that ignores synthetic clicks; attaches for a few ms, only during an ad). |
 | `background.js` | Service worker: defaults, DNR ruleset toggle, redirect guard (decision logic is a pure function). |
 | `content.js` | Ad detection, fast-forward, display-ad CSS, enforcement-dialog cleanup. All selectors live in the `CONFIG` object at the top. |
 | `rules.json` | Declarative net request block rules for ad domains and trackers. |

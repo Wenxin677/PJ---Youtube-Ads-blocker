@@ -148,8 +148,42 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
     patchTabState(tabId, { linkAt: Date.now() });
   } else if (msg.type === 'activity') {
     recordActivity(msg.kind).catch(() => {});
+  } else if (msg.type === 'trusted-click') {
+    // Only the top frame of a YouTube tab, only coordinates, only while an ad is active.
+    if (sender.frameId !== 0 || !/^https:\/\/([^/]*\.)?youtube\.com\//i.test(sender.url || '')) return;
+    trustedClick(tabId, Number(msg.x), Number(msg.y)).catch(() => {});
   }
 });
+
+// Real (isTrusted) left click through the debugger protocol. YouTube ignores synthetic clicks on some
+// Skip buttons. Attach -> click -> detach immediately (Chrome shows its "debugging" bar only meanwhile).
+const trustedStamps = [];
+const trustedBusy = new Set();
+async function trustedClick(tabId, x, y) {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > 10000 || y > 10000) return;
+  const now = Date.now();
+  while (trustedStamps.length && now - trustedStamps[0] > 60000) trustedStamps.shift();
+  if (trustedStamps.length >= 12 || trustedBusy.has(tabId)) return;
+  const prefs = await chrome.storage.local.get({ enabled: true, autoSkip: true });
+  const st = await getTabState(tabId);
+  if (!prefs.enabled || !prefs.autoSkip || !st.adActive) return;
+  trustedStamps.push(now);
+  trustedBusy.add(tabId);
+  const target = { tabId };
+  let attached = false;
+  try {
+    await chrome.debugger.attach(target, '1.3');
+    attached = true;
+    const ev = (type, extra) => chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent',
+      Object.assign({ type, x, y, button: 'left', clickCount: 1 }, extra));
+    await ev('mouseMoved', { button: 'none', clickCount: 0 });
+    await ev('mousePressed', { buttons: 1 });
+    await ev('mouseReleased', { buttons: 0 });
+  } finally {
+    if (attached) { try { await chrome.debugger.detach(target); } catch (_) { /* already detached */ } }
+    trustedBusy.delete(tabId);
+  }
+}
 
 // Append to the capped activity feed and bump the matching statistic, atomically (one lock) so
 // concurrent tabs never lose an update. Unknown kinds are ignored.
