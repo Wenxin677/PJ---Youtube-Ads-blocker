@@ -548,7 +548,7 @@
         st.lastAt = Date.now();
         clickStamps.push(st.lastAt);
         stats.clicks += 1;
-        const ctx = { sig: mediaSig(), wasAd: detectAd().ad };
+        const ctx = { sig: mediaSig(), wasAd: detectAd().ad, trusted: false };
         // Ladder: 1 TRUSTED click first (real input via the background worker: real YouTube ignores
         // untrusted events, so this is the one that works -> instant skip), 2 .click(), 3 synthetic
         // pointer/mouse sequence, 4 sequence on the element actually under the button's centre.
@@ -556,7 +556,7 @@
         log('skip-click', '#' + st.attempts + ' ' + mode + ' ' + describe(btn));
         if (mode === 'click') btn.click();
         else if (mode === 'sequence') dispatchSequence(btn);
-        else if (mode === 'trusted') trustedClick(btn);
+        else if (mode === 'trusted') { ctx.trusted = true; trustedClick(btn); }
         else {
           const r = btn.getBoundingClientRect();
           const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
@@ -574,7 +574,7 @@
         const newAd = !!ctx.sig && mediaSig() !== ctx.sig;
         if (gone || adEnded || newAd) {
           states.delete(btn); // a reused element (ad pod) can be clicked again for the next ad
-          if (lastSeekAt && lastSeekAt >= st.lastAt - S.verifyMs) {
+          if (ctx.trusted ? false : lastSeekAt && lastSeekAt >= st.lastAt - S.verifyMs) { // a trusted click is the skip itself; only synthetic ones can be confused with a fast-forward seek
             stats.ambiguous += 1;
             log('skip-ambiguous', 'fast-forward seek overlapped attempt #' + st.attempts);
           } else {
