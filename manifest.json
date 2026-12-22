@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YouTube Ad Skipper",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "description": "Personal-use YouTube ad skipper: automatically clicks Skip Ad when it becomes available, fast-forwards other in-video ads, hides display ads, blocks ad-network requests and closes ad popup tabs.",
   "minimum_chrome_version": "110",
   "permissions": [

@@ -67,9 +67,9 @@
       scheduleDelayMs: 50,     // coalesce observer bursts into one scan
       frameFallbackMs: 100,    // rAF may never fire in a background tab
       maxAttempts: 4,          // per button appearance; attempts alternate .click() / full pointer+mouse sequence
-      backoffMs: [0, 300, 600, 1000],
+      backoffMs: [0, 250, 500, 800],
       minClickGapMs: 250,
-      verifyMs: 400,           // look again this long after a click
+      verifyMs: 250,           // look again this long after a click
       maxClicksPerMinute: 24,  // global safety valve
       backstopMs: 1000,        // ad-tick backstop scan interval (observers are the primary trigger)
       pauseMs: 30000,          // ...after which skipping pauses this long
@@ -549,10 +549,10 @@
         clickStamps.push(st.lastAt);
         stats.clicks += 1;
         const ctx = { sig: mediaSig(), wasAd: detectAd().ad };
-        // Ladder: 1 .click(), 2 synthetic pointer/mouse sequence, 3 TRUSTED click (real input via the
-        // background worker: YouTube ignores untrusted events on some Skip buttons), 4 sequence on the
-        // element actually under the button's centre.
-        const mode = ['click', 'sequence', 'trusted', 'sequence-top'][(st.attempts - 1) % 4];
+        // Ladder: 1 TRUSTED click first (real input via the background worker: real YouTube ignores
+        // untrusted events, so this is the one that works -> instant skip), 2 .click(), 3 synthetic
+        // pointer/mouse sequence, 4 sequence on the element actually under the button's centre.
+        const mode = ['trusted', 'click', 'sequence', 'sequence-top'][(st.attempts - 1) % 4];
         log('skip-click', '#' + st.attempts + ' ' + mode + ' ' + describe(btn));
         if (mode === 'click') btn.click();
         else if (mode === 'sequence') dispatchSequence(btn);

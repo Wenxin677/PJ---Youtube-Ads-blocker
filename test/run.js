@@ -244,14 +244,14 @@ async function main() {
     await M(() => window.mock.skippableAd({ id: 'seq', behavior: 'sequence', revealMs: 400 }));
     await sleep(2400);
     r = await ad('seq');
-    check('skip: ignored .click() escalates to pointer/mouse sequence (2 clicks, 1 accepted)', r.clicks === 2 && r.eff === 1 && /content\.webm/.test(r.s.src), JSON.stringify({ clicks: r.clicks, eff: r.eff }));
+    check('skip: first attempt is the trusted click, accepted at once (1 click)', r.clicks === 1 && r.eff === 1 && /content\.webm/.test(r.s.src), JSON.stringify({ clicks: r.clicks, eff: r.eff }));
 
     // (5b) button that ignores every synthetic event -> 3rd attempt is a trusted click via chrome.debugger
     await sleep(800);
     await M(() => window.mock.skippableAd({ id: 'trust', behavior: 'trusted', revealMs: 400 }));
     await sleep(4500);
     r = await ad('trust');
-    check('skip: synthetic-proof button skipped by trusted debugger click (3 clicks, 1 accepted)', r.clicks === 3 && r.eff === 1 && /content\.webm/.test(r.s.src), JSON.stringify({ clicks: r.clicks, eff: r.eff }));
+    check('skip: synthetic-proof button skipped by trusted debugger click (1 click, 1 accepted)', r.clicks === 1 && r.eff === 1 && /content\.webm/.test(r.s.src), JSON.stringify({ clicks: r.clicks, eff: r.eff }));
 
     // (6) button that never reacts -> bounded attempts, skip-failed, no loop
     await sleep(500);
