@@ -96,7 +96,7 @@
     lastQuery = Date.now();
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      const res = tab && tab.id != null ? await chrome.tabs.sendMessage(tab.id, { type: 'get-diag' }) : null;
+      const res = tab && tab.id != null ? await chrome.tabs.sendMessage(tab.id, { type: 'get-diag' }, { frameId: 0 }) : null;
       diag = res && typeof res === 'object' ? res : null;
     } catch (_) { diag = null; }
     diagKnown = true;
@@ -148,7 +148,7 @@
     const out = { redirectLog: (await chrome.storage.local.get('redirectLog')).redirectLog || [] };
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      out.page = await chrome.tabs.sendMessage(tab.id, { type: 'get-diag' });
+      out.page = await chrome.tabs.sendMessage(tab.id, { type: 'get-diag' }, { frameId: 0 });
     } catch (_) { out.page = 'no YouTube content script in the active tab'; }
     try {
       await navigator.clipboard.writeText(JSON.stringify(out, null, 2));
