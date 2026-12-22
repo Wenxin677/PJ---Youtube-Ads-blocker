@@ -105,8 +105,9 @@
       let remaining = pod;
       const seen = new Set();
       for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) btn.addEventListener(t, () => seen.add(t));
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', (e) => {
         if (behavior === 'never') return;
+        if (behavior === 'trusted' && !e.isTrusted) return;   // like YouTube: synthetic events ignored
         if (behavior === 'sequence') {
           const ok = ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].every((t) => seen.has(t));
           seen.clear();
