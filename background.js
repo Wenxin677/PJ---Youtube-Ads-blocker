@@ -52,7 +52,7 @@ async function syncRuleset(enabled) {
       enabled ? { enableRulesetIds: [RULESET_ID] } : { disableRulesetIds: [RULESET_ID] }
     );
   } catch (err) {
-    console.warn('[YT Ad Skipper] Could not update ruleset:', err);
+    console.warn('[PJ Youtube Ads Blocker] Could not update ruleset:', err);
   }
 }
 
