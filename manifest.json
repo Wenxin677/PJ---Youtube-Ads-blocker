@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "YouTube Ad Skipper",
+  "name": "PJ Youtube Ads Blocker",
   "version": "3.1.0",
   "description": "Personal-use YouTube ad skipper: removes ads from the player data, instantly skips any that still play, hides display ads, blocks ad-network requests and closes ad popup tabs.",
   "minimum_chrome_version": "111",
@@ -23,7 +23,7 @@
     "128": "icons/icon128.png"
   },
   "action": {
-    "default_title": "YouTube Ad Skipper",
+    "default_title": "PJ Youtube Ads Blocker",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png"

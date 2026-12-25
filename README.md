@@ -1,4 +1,4 @@
-# YouTube Ad Skipper
+# PJ Youtube Ads Blocker
 
 A small Manifest V3 Chrome extension for **personal use** (loaded unpacked) that skips YouTube video ads, hides display ads and blocks ad-network requests, while trying not to break normal playback or trip YouTube's ad-blocker detection.
 
