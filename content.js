@@ -1,6 +1,7 @@
-// content.js — ad detection (multi-signal), safe fast-forward, display-ad hiding,
+// content.js — ad detection (multi-signal), safe instant skip (seek to end), display-ad hiding,
 // anti-adblock dialog cleanup, auto-play engine, diagnostics.
-// Design rules: never throw into the page, never leave the video muted/16x, every observer is
+// Design rules: never throw into the page, never leave the video muted, never change the
+// playback speed, every observer is
 // narrow and is disconnected when it is not needed.
 (() => {
   'use strict';
@@ -64,14 +65,14 @@
       minSizePx: 4,
       styleWalkDepth: 10,      // getComputedStyle walk from the button towards the player
       minOpacity: 0.1,
-      scheduleDelayMs: 50,     // coalesce observer bursts into one scan
+      scheduleDelayMs: 0,      // coalesce observer bursts into one scan (next task)
       frameFallbackMs: 100,    // rAF may never fire in a background tab
       maxAttempts: 4,          // per button appearance; attempts alternate .click() / full pointer+mouse sequence
       backoffMs: [0, 300, 800, 1500],
       minClickGapMs: 250,
       verifyMs: 400,           // look again this long after a click
       maxClicksPerMinute: 24,  // global safety valve
-      backstopMs: 1000,        // ad-tick backstop scan interval (observers are the primary trigger)
+      backstopMs: 250,         // ad-tick backstop scan interval (observers are the primary trigger)
       pauseMs: 30000,          // ...after which skipping pauses this long
       watchDepth: 10,          // attribute-watch the candidate and its ancestors up to the player
       maxWatched: 30,
@@ -119,15 +120,22 @@
     autoplayPathPrefixes: ['/watch', '/shorts/', '/live/'],
 
     // Tunables
-    adPlaybackRate: 16,        // Chrome's maximum
-    fallbackPlaybackRate: 1,   // used if the "saved" rate looks like our own ad rate
     adTickMs: 200,             // re-assert ad handling while an ad is showing
     maxAdLoopMs: 60000,        // watchdog: an "ad" that lasts longer than this is treated as a false positive
     watchdogCooldownMs: 15000, // after the watchdog fires, leave the player alone this long
     checkThrottleMs: 250,      // throttle for observer work
     counterFlushMs: 2000,      // batch counter writes
     seekEpsilonSec: 0.05,
-    seekGraceMs: 150,          // no seeking in the first moments of an ad cycle
+    seekGraceMs: 150,          // no seeking right after an ad starts or the media changes
+    maxAdElapsedSec: 180,      // never seek media already this far in (resumed content / live edge)
+    contentLengthToleranceSec: 2,
+    contentSettleMs: 2000,     // after an ad, wait this long before trusting a duration as content
+    maxContentLengths: 10,
+    lengthsAttr: 'data-ytas-len',   // written by prune.js (MAIN world)
+    pruneAttr: 'data-ytas-prune',   // read by prune.js
+    pruneKey: 'ytas-prune',         // localStorage copy, readable at document_start
+    // Video events (they do not bubble: captured on the player) that can make a skip possible.
+    mediaEvents: ['emptied', 'loadstart', 'loadedmetadata', 'durationchange', 'canplay', 'playing', 'timeupdate'],
     maxAdDurationSec: 900,     // never seek media longer than this (real content, not an ad)
     maxErrorsPerMinute: 10,    // above this the extension goes "degraded" (hands the player back)
     degradedCooldownMs: 60000,
@@ -146,7 +154,7 @@
   // ---------------------------------------------------------------------------
   // State
   // ---------------------------------------------------------------------------
-  // autoSkip: click verified Skip buttons. fastForward: mute / 16x / seek-to-end during ads.
+  // autoSkip: click verified Skip buttons. fastForward ("Instant skip"): mute + seek-to-end during ads.
   const prefs = { enabled: true, autoplay: true, redirectGuard: true, autoSkip: true, fastForward: true };
   let started = false;
   let rootObserver = null;      // only alive while the player or popup host has not been found yet
@@ -164,13 +172,19 @@
   let adCooldownUntil = 0;
   let adTimer = null;
   let checkTimer = null;
-  let saved = null;             // { video, muted, rate, wasPlaying }
+  let saved = null;             // { video, muted, wasPlaying }
+  let seekTimer = null;         // fires when the seek grace period ends
+  let mediaChangedAt = 0;
+  let mediaDuration = NaN;
+  let adEndedAt = 0;
+  let seekedDuration = NaN;     // length of the last ad we seeked
+  const contentLengths = [];    // durations seen playing outside ads: never seek these
   let pendingCount = 0;
   let flushTimer = null;
   let degradedUntil = 0;
   let errorStamps = [];
   let lastBackstopAt = 0;       // last time the ad tick ran the skip-scan backstop
-  let lastSeekAt = 0;           // last time fastForwardAd seeked (makes a skip outcome ambiguous)
+  let lastSeekAt = 0;           // last time seekAd seeked (makes a skip outcome ambiguous)
   let ffSentThisCycle = false;  // 'fast-forwarded' activity sent once per ad cycle
   const diag = [];
 
@@ -277,40 +291,90 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Ad fast-forward
+  // Instant skip: mute and jump to the end of the ad. The playback speed is never touched.
   // ---------------------------------------------------------------------------
-  // Runs on ad start and then every adTickMs while the ad is showing.
-  function fastForwardAd() {
-    safe('ffwd', () => {
-      // Re-verify on every tick: if the signals vanished we must give the video back immediately.
+  // Runs on ad start, on video events and every adTickMs while the ad is showing.
+  function handleAd() {
+    safe('ad', () => {
+      // Re-verify every time: if the signals vanished we must give the video back immediately.
       if (!detectAd().ad) { evaluateAdState(); return; }
-      // Backstop only (the engine is observer-driven): a full scan about once a second, not every tick.
+      // Backstop only (the engine is observer-driven).
       if (Date.now() - lastBackstopAt >= CONFIG.skip.backstopMs) { lastBackstopAt = Date.now(); skipEngine.scan(); }
       if (Date.now() - adSince > CONFIG.maxAdLoopMs) { watchdogRelease(); return; }
       if (!prefs.fastForward) return;
 
       const video = getVideo();
-      if (video) {
-        // Save the user's values only once per ad cycle, so a second ad in a pod
-        // can't overwrite them with our own muted / 16x values.
-        if (!saved) saved = { video, muted: video.muted, rate: video.playbackRate, wasPlaying: !video.paused };
-
-        video.muted = true;
-        if (video.playbackRate !== CONFIG.adPlaybackRate) video.playbackRate = CONFIG.adPlaybackRate;
-
-        // Seeking is only safe once the duration is a real, finite number (live streams report Infinity).
-        // Skip the very first tick (the <video> may still hold real content while the ad source swaps in)
-        // and anything too long to be an ad.
-        const d = video.duration;
-        if (Date.now() - adSince >= CONFIG.seekGraceMs && video.readyState >= 1 &&
-            Number.isFinite(d) && d > 0 && d <= CONFIG.maxAdDurationSec &&
-            video.currentTime < d - CONFIG.seekEpsilonSec) {
-          video.currentTime = d;
-          lastSeekAt = Date.now();
-          if (!ffSentThisCycle) { ffSentThisCycle = true; send({ type: 'activity', kind: 'fast-forwarded' }); }
-        }
-      }
+      if (!video) return;
+      // Save the user's value only once per ad cycle, so a second ad in a pod
+      // can't overwrite it with our own muted value.
+      if (!saved) saved = { video, muted: video.muted, wasPlaying: !video.paused };
+      video.muted = true;
+      seekAd(video);
     });
+  }
+
+  function isContentLength(d) {
+    const published = (document.documentElement.getAttribute(CONFIG.lengthsAttr) || '').split(',').map(Number);
+    return contentLengths.concat(published)
+      .some((n) => n > 0 && Math.abs(n - d) <= CONFIG.contentLengthToleranceSec);
+  }
+
+  // Seeking the user's real video to the end is the worst thing this extension could do, so every
+  // condition here must hold. Live streams report Infinity and are never seeked.
+  function seekAd(video) {
+    const d = video.duration;
+    if (video.readyState < 1 || !Number.isFinite(d) || d <= 0 || d > CONFIG.maxAdDurationSec) return;
+    if (video.currentTime >= d - CONFIG.seekEpsilonSec || video.currentTime > CONFIG.maxAdElapsedSec) return;
+    if (isContentLength(d)) return;
+    // The ad class can appear before the source swaps to the ad, or linger after it swaps back:
+    // wait until both the ad state and this media have been stable for the grace period.
+    const wait = Math.max(adSince, mediaChangedAt) + CONFIG.seekGraceMs - Date.now();
+    if (wait > 0) {
+      if (!seekTimer) seekTimer = setTimeout(() => { seekTimer = null; if (adShowing) handleAd(); }, wait);
+      return;
+    }
+    video.currentTime = d;
+    seekedDuration = d;
+    lastSeekAt = Date.now();
+    if (!ffSentThisCycle) { ffSentThisCycle = true; send({ type: 'activity', kind: 'fast-forwarded' }); }
+  }
+
+  // Learn the real video's length while it plays with no sign of an ad.
+  function noteContentLength(video) {
+    const d = video.duration;
+    if (adShowing || !Number.isFinite(d) || d <= 0 || d === seekedDuration) return;
+    if (video.ended || video.currentTime < 1 || video.currentTime > d - 1) return;
+    if (Date.now() - adEndedAt < CONFIG.contentSettleMs) return;
+    if (contentLengths.includes(d)) return;
+    const a = detectAd();
+    if (a.strong || a.weak > 0) return;
+    contentLengths.push(d);
+    if (contentLengths.length > CONFIG.maxContentLengths) contentLengths.shift();
+  }
+
+  function onMediaEvent(e) {
+    safe('media', () => {
+      const video = e.target;
+      if (!video || video !== getVideo()) return;
+      if (e.type === 'timeupdate') { if (!adShowing) noteContentLength(video); return; }
+      // YouTube may reuse one blob src for ad and content, so changes are detected by events.
+      if (e.type === 'emptied' || e.type === 'loadstart' ||
+          (e.type === 'durationchange' && !(Math.abs(video.duration - mediaDuration) <= 0.5))) {
+        mediaChangedAt = Date.now();
+      }
+      if (e.type === 'durationchange') mediaDuration = video.duration;
+      if (adShowing) handleAd(); else evaluateAdState();
+    });
+  }
+
+  // A Skip button that fades in produces no mutation when it becomes visible.
+  function onRevealEnd() { if (adShowing) skipEngine.schedule(); }
+
+  function listenPlayer(el, on) {
+    if (!el) return;
+    const fn = on ? 'addEventListener' : 'removeEventListener';
+    CONFIG.mediaEvents.forEach((t) => el[fn](t, onMediaEvent, true));
+    ['transitionend', 'animationend'].forEach((t) => el[fn](t, onRevealEnd, true));
   }
 
   // ---------------------------------------------------------------------------
@@ -668,19 +732,14 @@
     try {
       if (!saved) return;
       const video = saved.video && saved.video.isConnected ? saved.video : getVideo();
-      if (video) {
-        video.muted = saved.muted;
-        video.playbackRate = saved.rate === CONFIG.adPlaybackRate
-          ? CONFIG.fallbackPlaybackRate
-          : saved.rate;
-      }
+      if (video) video.muted = saved.muted;
     } catch (_) { /* never throw */ }
     saved = null;
   }
 
   function startAdLoop() {
-    fastForwardAd();
-    if (!adTimer) adTimer = setInterval(fastForwardAd, CONFIG.adTickMs);
+    handleAd();
+    if (!adTimer) adTimer = setInterval(handleAd, CONFIG.adTickMs);
     try {
       if (adObserver && player) adObserver.observe(player, { childList: true, subtree: true });
     } catch (_) { /* never throw */ }
@@ -688,6 +747,8 @@
 
   function stopAdLoop() {
     if (adTimer) { clearInterval(adTimer); adTimer = null; }
+    if (seekTimer) { clearTimeout(seekTimer); seekTimer = null; }
+    adEndedAt = Date.now();
     if (adObserver) adObserver.disconnect();
   }
 
@@ -931,6 +992,7 @@
       send({ type: 'activity', kind: 'ad-ended' });
     }
     restorePlayback();
+    listenPlayer(player, false);
     player = found;
     if (!player) return;
     try {
@@ -938,6 +1000,7 @@
       if (player.parentElement) parentObserver.observe(player.parentElement, { childList: true });
     } catch (_) { /* never throw */ }
     zoneEl = null;
+    listenPlayer(player, true);
     ensureZone();
     log('player-attached', player.id || player.className);
     evaluateAdState();
@@ -1015,7 +1078,7 @@
     adZoneObserver = new MutationObserver(() => {
       skipEngine.schedule();               // a skip button may have mounted (coalesced inside the engine)
       if (zoneTimer) return;               // coalesce bursts of ad-DOM mutations
-      zoneTimer = setTimeout(() => { zoneTimer = null; evaluateAdState(); }, 100);
+      zoneTimer = setTimeout(() => { zoneTimer = null; evaluateAdState(); }, 16);
     });
     popupObserver = new MutationObserver(handleEnforcement);
     adObserver = new MutationObserver(() => { skipEngine.schedule(); evaluateAdState(); });
@@ -1048,6 +1111,7 @@
     skipEngine.reset();
     restorePlayback();
     autoplay.disarm();
+    listenPlayer(player, false);
     player = null;
     popupHost = null;
     removeStyle();
@@ -1070,7 +1134,15 @@
     send({ type: 'user-link' });
   }
 
+  // Hand the master switch to prune.js, which runs in the page's world without chrome.storage.
+  function publishPruneFlag() {
+    const v = prefs.enabled ? 'on' : 'off';
+    try { document.documentElement.setAttribute(CONFIG.pruneAttr, v); } catch (_) { /* never throw */ }
+    try { localStorage.setItem(CONFIG.pruneKey, v); } catch (_) { /* storage blocked */ }
+  }
+
   function apply() {
+    publishPruneFlag();
     if (prefs.enabled) start(); else stop();
   }
 

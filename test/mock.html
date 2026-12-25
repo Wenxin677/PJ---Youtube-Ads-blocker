@@ -13,6 +13,7 @@
 </style>
 </head>
 <body>
+<script>var ytInitialPlayerResponse = { playabilityStatus: { status: 'OK' }, videoDetails: { videoId: 'aaa', lengthSeconds: '90' }, adPlacements: [1], playerAds: [1], adSlots: [1], adBreakHeartbeatParams: 'x', streamingData: { formats: [1] } };</script>
 <ytd-app>
   <ytd-masthead><button id="skip-navigation" class="skip-button" aria-label="Skip navigation" data-m="masthead">Skip navigation</button></ytd-masthead>
   <ytd-popup-container></ytd-popup-container>
@@ -34,11 +35,11 @@
 <script>
   let v = document.querySelector('video'), p = document.getElementById('movie_player');
   const base = location.origin;
-  const keepRate = () => { v.playbackRate = 1.5; };
+  const rates = [];                        // every playback speed the video ever takes
   function initVideo() {
     v.src = base + '/content.webm';
-    v.playbackRate = 1.5;                 // the user's own speed — must be restored after ads
-    v.addEventListener('loadedmetadata', keepRate);
+    v.defaultPlaybackRate = v.playbackRate = 1.5;   // the user's own speed (survives source swaps)
+    v.addEventListener('ratechange', () => rates.push(v.playbackRate));
   }
   initVideo();
   const zone = () => p.querySelector('.video-ads');
@@ -55,6 +56,15 @@
     clicks: {},        // data-m -> click events received
     effective: {},     // data-m -> clicks the button's own handler accepted
     latency: {},       // data-m -> [ms from reveal to accepted click]
+    rates,
+    // Ad UI without a source swap (class arriving early / lingering).
+    markAd() {
+      p.classList.add('ad-showing', 'ad-interrupting');
+      for (const c of ['ytp-ad-player-overlay', 'ytp-ad-text']) { const e = document.createElement('div'); e.className = c; zone().appendChild(e); weakEls.push(e); }
+    },
+    swapToAd(n = 1) { v.dataset.content = v.src; v.dataset.t = v.currentTime; v.src = base + '/ad.webm?n=' + n; v.play().catch(() => {}); },
+    swapToContent() { v.src = v.dataset.content; v.play().catch(() => {}); },
+    nextAd(n) { v.src = base + '/ad.webm?n=' + n; v.play().catch(() => {}); },
     startAd({ classes = true, weak = true } = {}) {
       v.dataset.content = v.src; v.dataset.t = v.currentTime;
       v.src = base + '/ad.webm'; v.play().catch(() => {});

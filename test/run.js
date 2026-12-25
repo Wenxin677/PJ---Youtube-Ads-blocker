@@ -33,6 +33,9 @@ async function launch(extraArgs = []) {
         const s = +m[1], e = m[2] ? +m[2] : buf.length - 1;
         return route.fulfill({ status: 206, body: buf.subarray(s, e + 1), contentType: 'video/webm', headers: { 'accept-ranges': 'bytes', 'content-range': `bytes ${s}-${e}/${buf.length}` } });
       }
+      if (u.pathname.startsWith('/youtubei/v1/player')) {
+        return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ videoDetails: { videoId: 'z', lengthSeconds: '90' }, adPlacements: [1], playerAds: [1], adSlots: [1], adBreakHeartbeatParams: 'x', streamingData: { formats: [1] } }) });
+      }
       return route.fulfill({ body: mock, contentType: 'text/html' });
     }
     if (u.protocol.startsWith('http')) return route.fulfill({ body: '<title>other</title>external page', contentType: 'text/html' });
@@ -56,14 +59,23 @@ async function main() {
     check('autoplay: paused video starts by itself', await page.evaluate(() => !document.querySelector('video').paused));
 
     // Strong signal: ad classes
-    await page.evaluate(() => window.mock.startAd());
-    await sleep(1200);
+    const skipMs = await page.evaluate(() => new Promise((res) => {
+      const t0 = performance.now();
+      window.mock.startAd();
+      (function poll() {
+        const s = window.mock.state();
+        if ((/ad\.webm/.test(s.src) && s.time >= s.duration - 0.5) || performance.now() - t0 > 3000) res(Math.round(performance.now() - t0));
+        else setTimeout(poll, 10);
+      })();
+    }));
+    check('ad: instantly skipped (< 700 ms from ad start)', skipMs < 700, 'ms=' + skipMs);
+    await sleep(800);
     let s = await page.evaluate(() => window.mock.state());
-    check('ad: muted + fast-forwarded to end', s.muted && s.rate === 16 && s.time >= s.duration - 0.5, JSON.stringify(s));
+    check('ad: muted + jumped to end at the user speed', s.muted && s.rate === 1.5 && s.time >= s.duration - 0.5, JSON.stringify(s));
     await page.evaluate(() => window.mock.endAd());
     await sleep(1500);
     s = await page.evaluate(() => window.mock.state());
-    check('ad end: mute/speed restored to user values', !s.muted && s.rate === 1.5, JSON.stringify(s));
+    check('ad end: mute restored, speed unchanged', !s.muted && s.rate === 1.5, JSON.stringify(s));
     check('ad end: content video plays again', !s.paused);
     await sleep(2500);
     const counter = (await sw.evaluate(() => chrome.storage.local.get('counter'))).counter;
@@ -73,9 +85,10 @@ async function main() {
     await page.evaluate(() => window.mock.startAd({ classes: false }));
     await sleep(1000);
     s = await page.evaluate(() => window.mock.state());
+    const weakOk = s.muted && s.rate === 1.5 && s.time >= s.duration - 0.5;
     let weakDiag = '';
-    if (!(s.muted && s.rate === 16)) weakDiag = JSON.stringify(await sw.evaluate(async () => { const [t] = await chrome.tabs.query({ url: '*://www.youtube.com/watch*' }); return chrome.tabs.sendMessage(t.id, { type: 'get-diag' }); }));
-    check('ad: detected from DOM signals when class markers are absent', s.muted && s.rate === 16, JSON.stringify(s) + weakDiag);
+    if (!weakOk) weakDiag = JSON.stringify(await sw.evaluate(async () => { const [t] = await chrome.tabs.query({ url: '*://www.youtube.com/watch*' }); return chrome.tabs.sendMessage(t.id, { type: 'get-diag' }); }));
+    check('ad: detected from DOM signals when class markers are absent', weakOk, JSON.stringify(s) + weakDiag);
     await page.evaluate(() => window.mock.endAd({ classes: false }));
     await sleep(1000);
 
@@ -85,6 +98,71 @@ async function main() {
     s = await page.evaluate(() => window.mock.state());
     check('no false positive: one stray ad element leaves video alone', !s.muted && s.rate === 1.5 && s.time < s.duration - 5, JSON.stringify(s));
     await page.evaluate(() => window.mock.clearWeak());
+
+    // Real video must never be seeked: class arrives before the source swaps, then lingers after it.
+    const safeContent = (x) => /content\.webm/.test(x.src) && x.time < x.duration - 5;
+    await sleep(2500); // let the content play so its length is known
+    await page.evaluate(() => window.mock.markAd());
+    await sleep(1000);
+    s = await page.evaluate(() => window.mock.state());
+    check('safety: content not seeked when ad class appears before the source swap', safeContent(s), JSON.stringify(s));
+    await page.evaluate(() => window.mock.swapToAd());
+    await sleep(900);
+    s = await page.evaluate(() => window.mock.state());
+    check('ad after early class is still skipped', /ad\.webm/.test(s.src) && s.time >= s.duration - 0.5, JSON.stringify(s));
+    await page.evaluate(() => window.mock.nextAd(2));
+    await sleep(900);
+    s = await page.evaluate(() => window.mock.state());
+    check('ad pod: second ad skipped too', /n=2/.test(s.src) && s.time >= s.duration - 0.5, JSON.stringify(s));
+    await page.evaluate(() => window.mock.swapToContent());
+    await sleep(1200);
+    s = await page.evaluate(() => window.mock.state());
+    check('safety: content not seeked while ad class lingers after the ad', safeContent(s), JSON.stringify(s));
+    await page.evaluate(() => window.mock.endAd());
+    await sleep(800);
+    check('playbackRate never changed', await page.evaluate(() => window.mock.rates.every((r) => r === 1.5)), JSON.stringify(await page.evaluate(() => window.mock.rates)));
+
+    // Pre-roll with content that never played: its length comes from the player response.
+    const pre = await ctx.newPage();
+    await pre.goto('https://www.youtube.com/?preroll');
+    await sleep(1500);
+    await pre.evaluate(() => window.mock.markAd());
+    await pre.evaluate(() => { const v = document.querySelector('video'); v.src = location.origin + '/content.webm'; });
+    await sleep(1200);
+    s = await pre.evaluate(() => window.mock.state());
+    check('safety: never-played content of the announced length is not seeked', s.duration > 80 && s.time < 5, JSON.stringify(s));
+    await pre.close();
+    await page.bringToFront();
+
+    // Ad fields are pruned from player responses; everything else is left alone.
+    const pruned = () => page.evaluate(async () => {
+      const ad = ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams'];
+      const has = (o) => ad.filter((k) => k in o).length;
+      const body = () => JSON.stringify({ videoDetails: {}, adPlacements: [1], playerAds: [1], adSlots: [1], adBreakHeartbeatParams: 'x', keep: 1 });
+      const viaFetch = await (await fetch('/youtubei/v1/player', { method: 'POST' })).json();
+      const viaParse = JSON.parse(body());
+      const wrapped = JSON.parse('{"playerResponse":' + body() + '}').playerResponse;
+      window.ytInitialPlayerResponse = JSON.parse(body());
+      const other = JSON.parse('{"adSlots":[1],"title":"not a player response"}');
+      return {
+        initial: has(window.ytInitialPlayerResponse), fetch: has(viaFetch), parse: has(viaParse), wrapped: has(wrapped),
+        kept: viaParse.keep === 1 && viaFetch.streamingData.formats.length === 1, other: has(other),
+      };
+    });
+    const firstLoad = await ctx.newPage();
+    await firstLoad.goto('https://www.youtube.com/?prune');
+    const init = await firstLoad.evaluate(() => Object.keys(window.ytInitialPlayerResponse));
+    check('prune: initial player response stripped of ad fields only', init.join() === 'playabilityStatus,videoDetails,streamingData', init.join());
+    await firstLoad.close();
+    await page.bringToFront();
+    let pr = await pruned();
+    check('prune: fetch / JSON.parse / assignment stripped, other data intact', !pr.initial && !pr.fetch && !pr.parse && !pr.wrapped && pr.kept && pr.other === 1, JSON.stringify(pr));
+    await sw.evaluate(() => chrome.storage.local.set({ enabled: false }));
+    await sleep(500);
+    pr = await pruned();
+    check('prune: disabled toggle leaves responses untouched', pr.fetch === 4 && pr.parse === 4 && pr.initial === 4, JSON.stringify(pr));
+    await sw.evaluate(() => chrome.storage.local.set({ enabled: true }));
+    await sleep(500);
 
     // Anti-adblock dialog vs normal dialog
     await page.evaluate(() => window.mock.addDialogs());

@@ -15,7 +15,7 @@
     'skip-detected': ['Skip button detected', 'i-skip', '--warn'],
     'skipped': ['Ad skipped automatically', 'i-check', '--ok'],
     'skip-failed': ['Skip click not confirmed', 'i-warn', '--accent'],
-    'fast-forwarded': ['Ad fast-forwarded', 'i-ff', '--ok'],
+    'fast-forwarded': ['Ad skipped instantly', 'i-ff', '--ok'],
     'ad-ended': ['Ad ended — playback restored', 'i-play', '--muted'],
     'tab-closed': ['Ad popup tab closed', 'i-tab', '--muted'],
   };
@@ -48,7 +48,7 @@
     if (!on) msg = 'Paused — ads will play normally.';
     else if (!diagKnown) msg = 'Checking this tab…';
     else if (!diag) msg = 'Open a YouTube video to start.';
-    else if (diag.adShowing) msg = diag.skip ? 'Skip button available — clicking it now.' : (diag.fastForward ? 'Unskippable ad — fast-forwarding.' : 'An ad is playing on this tab.');
+    else if (diag.adShowing) msg = diag.skip && diag.skip.available ? 'Skip button available — clicking it now.' : (diag.fastForward ? 'Ad playing — skipping it now.' : 'An ad is playing on this tab.');
     else msg = 'Watching this YouTube tab — no ad right now.';
     if (line.textContent !== msg) line.textContent = msg;
   }
