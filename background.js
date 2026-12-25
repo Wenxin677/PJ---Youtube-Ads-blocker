@@ -7,10 +7,10 @@ const RULESET_ID = 'youtube_ad_rules';
 const DEFAULTS = {
   enabled: true, autoplay: true, redirectGuard: true,
   autoSkip: true,        // click a verified, visible, enabled Skip Ad button
-  fastForward: true,     // mute + 16x + seek-to-end for ads
+  fastForward: true,     // instant skip: mute + seek-to-end for ads
   counter: 0,            // ads detected
   skipped: 0,            // verified Skip Ad button clicks
-  fastForwarded: 0,      // ads that were fast-forwarded
+  fastForwarded: 0,      // ads that were instantly skipped
   blockedTabs: 0,        // ad popup tabs closed
 };
 const STAT_KEYS = ['counter', 'skipped', 'fastForwarded', 'blockedTabs'];
